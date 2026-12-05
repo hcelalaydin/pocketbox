@@ -1,0 +1,220 @@
+import Foundation
+import Observation
+import CoreLocation
+import UIKit
+import BackgroundTasks
+
+/// Keeps Linux alive while the app is in the background, if the user opts in.
+///
+/// Layer 1, Session Journal (opt-in, free): low-accuracy location updates with
+/// the "location" background mode. The journal is the feature; staying alive
+/// is the side effect. Works with "While Using" permission.
+/// Layer 2, Continued processing (iOS 26+): "Keep running" on a busy tab asks
+/// iOS for a BGContinuedProcessingTask with a system progress UI.
+///
+/// The app works fully without either; denying location changes nothing else.
+@Observable
+final class KeepAliveManager: NSObject {
+    enum AutoStop: Int, CaseIterable, Identifiable {
+        case oneHour = 3600, fourHours = 14400, never = 0
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .oneHour: "After 1 hour in background"
+            case .fourHours: "After 4 hours in background"
+            case .never: "Never"
+            }
+        }
+    }
+
+    var journalEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(journalEnabled, forKey: "keepalive.journal")
+            journalEnabled ? beginIfPossible() : endLocation()
+        }
+    }
+    var autoStop: AutoStop {
+        didSet { UserDefaults.standard.set(autoStop.rawValue, forKey: "keepalive.autostop") }
+    }
+    private(set) var authorization: CLAuthorizationStatus
+    private(set) var isUpdatingLocation = false
+    private(set) var backgroundSince: Date?
+    private(set) var continuedTaskTitle: String?
+
+    @ObservationIgnored let journal: SessionJournal
+    @ObservationIgnored private let manager = CLLocationManager()
+    @ObservationIgnored private var autoStopTimer: Timer?
+    @ObservationIgnored private var hasActiveWork: () -> Bool = { false }
+    @ObservationIgnored private var continuedTask: AnyObject?
+    @ObservationIgnored private var continuedProgressTimer: Timer?
+    @ObservationIgnored private var continuedProgress: () -> (fraction: Double?, done: Bool) = { (nil, true) }
+
+    static var continuedTaskPrefix: String { (Bundle.main.bundleIdentifier ?? "dev.pocketbox.app") + ".continued" }
+
+    init(journal: SessionJournal) {
+        self.journal = journal
+        journalEnabled = UserDefaults.standard.bool(forKey: "keepalive.journal")
+        autoStop = AutoStop(rawValue: UserDefaults.standard.integer(forKey: "keepalive.autostop")) ?? .fourHours
+        authorization = manager.authorizationStatus
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.distanceFilter = 500
+        manager.pausesLocationUpdatesAutomatically = false
+        manager.activityType = .other
+    }
+
+    func configure(hasActiveWork: @escaping () -> Bool) {
+        self.hasActiveWork = hasActiveWork
+        registerContinuedProcessing()
+    }
+
+    var permissionDenied: Bool { authorization == .denied || authorization == .restricted }
+
+    /// Called when the user turns the journal on: asks for permission if needed.
+    func enableJournal() {
+        if authorization == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        }
+        journalEnabled = true
+    }
+
+    /// Start location updates while there is something worth keeping alive.
+    /// Must happen in the foreground: iOS does not allow starting them later.
+    func beginIfPossible() {
+        guard journalEnabled, !isUpdatingLocation else { return }
+        guard authorization == .authorizedWhenInUse || authorization == .authorizedAlways else {
+            if authorization == .notDetermined { manager.requestWhenInUseAuthorization() }
+            return
+        }
+        manager.allowsBackgroundLocationUpdates = true
+        manager.showsBackgroundLocationIndicator = true
+        manager.startUpdatingLocation()
+        isUpdatingLocation = true
+    }
+
+    private func endLocation() {
+        guard isUpdatingLocation else { return }
+        manager.stopUpdatingLocation()
+        manager.allowsBackgroundLocationUpdates = false
+        isUpdatingLocation = false
+    }
+
+    // MARK: App lifecycle
+
+    func appDidEnterBackground(runningSessions: Int) {
+        backgroundSince = Date()
+        if journalEnabled, isUpdatingLocation, runningSessions > 0 {
+            journal.record(.backgrounded, "\(runningSessions) session\(runningSessions == 1 ? "" : "s") kept running")
+        }
+        if isUpdatingLocation, !hasActiveWork(), runningSessions == 0 {
+            endLocation()
+        }
+        autoStopTimer?.invalidate()
+        if autoStop != .never, isUpdatingLocation {
+            autoStopTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(autoStop.rawValue), repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.endLocation() }
+            }
+        }
+    }
+
+    func appWillEnterForeground() {
+        backgroundSince = nil
+        autoStopTimer?.invalidate()
+        autoStopTimer = nil
+        beginIfPossible()
+    }
+
+    // MARK: Continued processing (iOS 26)
+
+    var supportsContinuedProcessing: Bool {
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+
+    private func registerContinuedProcessing() {
+        guard #available(iOS 26.0, *) else { return }
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.continuedTaskPrefix + ".*", using: .main) { [weak self] task in
+            MainActor.assumeIsolated {
+                guard let self, let task = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self.run(task)
+            }
+        }
+    }
+
+    /// Asks iOS to keep a busy tab running in the background with a progress UI.
+    func requestContinuedProcessing(title: String, subtitle: String,
+                                    progress: @escaping () -> (fraction: Double?, done: Bool)) -> String? {
+        guard #available(iOS 26.0, *) else { return "Needs iOS 26 or later." }
+        continuedProgress = progress
+        let request = BGContinuedProcessingTaskRequest(
+            identifier: Self.continuedTaskPrefix + "." + UUID().uuidString.prefix(8),
+            title: title, subtitle: subtitle)
+        request.strategy = .fail
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            continuedTaskTitle = title
+            return nil
+        } catch {
+            return "iOS could not start background processing right now (\(error.localizedDescription))."
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func run(_ task: BGContinuedProcessingTask) {
+        continuedTask = task
+        task.progress.totalUnitCount = 100
+        task.expirationHandler = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finishContinued(success: false)
+            }
+        }
+        continuedProgressTimer?.invalidate()
+        continuedProgressTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let task = self.continuedTask as? BGContinuedProcessingTask else { return }
+                let state = self.continuedProgress()
+                if state.done {
+                    task.progress.completedUnitCount = 100
+                    self.finishContinued(success: true)
+                    return
+                }
+                if let fraction = state.fraction {
+                    task.progress.completedUnitCount = Int64(fraction * 100)
+                } else {
+                    // Keep reporting movement so the system does not treat the task as stalled.
+                    task.progress.completedUnitCount = min(95, task.progress.completedUnitCount + 1)
+                }
+            }
+        }
+    }
+
+    private func finishContinued(success: Bool) {
+        continuedProgressTimer?.invalidate()
+        continuedProgressTimer = nil
+        if #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask {
+            task.setTaskCompleted(success: success)
+        }
+        continuedTask = nil
+        continuedTaskTitle = nil
+    }
+}
+
+extension KeepAliveManager: @preconcurrency CLLocationManagerDelegate {
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        authorization = manager.authorizationStatus
+        if journalEnabled { beginIfPossible() }
+        if permissionDenied { endLocation() }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        if let last = locations.last { journal.currentLocation = last }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {
+        // Errors (e.g. no fix indoors) do not matter: staying alive is what counts.
+    }
+}

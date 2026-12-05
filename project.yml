@@ -1,0 +1,159 @@
+name: Pocketbox
+options:
+  bundleIdPrefix: dev.pocketbox
+  deploymentTarget:
+    iOS: "18.2"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  # scripts/build-runtime.sh always builds the runtime optimised for arm64,
+  # whatever configuration the app itself is built in.
+  defaultConfig: Debug
+
+projectReferences:
+  LibArchive:
+    path: Vendor/ios-linuxkit/deps/libarchive.xcodeproj
+
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.99.5
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ARCHS: arm64
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    CLANG_ENABLE_OBJC_ARC: YES
+
+targets:
+  Pocketbox:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.2"
+    sources:
+      - path: Pocketbox
+        excludes:
+          - "Resources/Recipes"
+          - "Resources/Guest"
+      - path: Pocketbox/Resources/Recipes
+        type: folder
+        buildPhase: resources
+      - path: Pocketbox/Resources/Guest
+        type: folder
+        buildPhase: resources
+      - path: Vendor/ios-linuxkit/app/PasteboardDevice.m
+        group: Pocketbox/Runtime/Upstream
+      - path: Vendor/ios-linuxkit/tools/fakefs.c
+        group: Pocketbox/Runtime/Upstream
+    dependencies:
+      - target: LibArchive/libarchive
+        link: false
+        embed: false
+      - package: SwiftTerm
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreLocation.framework
+      - sdk: libbz2.tbd
+      - sdk: libiconv.tbd
+      - sdk: libresolv.tbd
+      - sdk: libsqlite3.tbd
+      - sdk: libz.tbd
+    preBuildScripts:
+      - name: Build Linux runtime (Meson + Ninja)
+        script: "\"$SRCROOT/scripts/build-runtime.sh\""
+        basedOnDependencyAnalysis: false
+      - name: Bundle verified Alpine rootfs
+        script: "\"$SRCROOT/scripts/bundle-rootfs.sh\""
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/root.tar.gz
+    info:
+      path: Pocketbox/Support/Info.plist
+      properties:
+        CFBundleDisplayName: Pocketbox
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIAppFonts:
+          - JetBrainsMonoNerdFontMono-Regular.ttf
+          - JetBrainsMonoNerdFontMono-Bold.ttf
+        UIBackgroundModes:
+          - location
+        BGTaskSchedulerPermittedIdentifiers:
+          - $(PRODUCT_BUNDLE_IDENTIFIER).continued.*
+        NSLocationWhenInUseUsageDescription: "Pocketbox uses your location only for the optional Session Journal, which records where your terminal sessions and dev servers ran. While the journal is on, iOS lets your sessions keep running in the background. Locations never leave this device."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "Pocketbox uses your location only for the optional Session Journal, which records where your terminal sessions and dev servers ran. Locations never leave this device."
+        NSLocalNetworkUsageDescription: "Pocketbox needs local network access only when a dev server you start listens on all interfaces, so other devices on your Wi-Fi can open it."
+        NSCameraUsageDescription: "Pocketbox does not use the camera."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pocketbox.app
+        PRODUCT_NAME: Pocketbox
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: YES
+        CODE_SIGN_ENTITLEMENTS: Pocketbox/Support/Pocketbox.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Pocketbox/Runtime/Pocketbox-Bridging-Header.h
+        SWIFT_STRICT_CONCURRENCY: complete
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) GUEST_ARM64=1 DEBUG=1"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: NO
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/ios-linuxkit $(SRCROOT)/Vendor/ios-linuxkit/deps/libarchive/libarchive"
+        RUNTIME_BUILD_DIR: "$(BUILD_DIR)/Runtime$(EFFECTIVE_PLATFORM_NAME)"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(RUNTIME_BUILD_DIR)/meson $(BUILT_PRODUCTS_DIR)"
+        OTHER_LDFLAGS: "$(inherited) -ObjC -lish -lish_emu -lfakefs -larchive"
+        ROOTFS_URL: dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.2-aarch64.tar.gz
+        ROOTFS_SHA256: 9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773
+        ROOTFS_ARCH: aarch64
+        # Lets the guest use a full 48-bit address space and more RAM on devices that allow it.
+        ENABLE_PREVIEWS: YES
+
+  PocketboxTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.2"
+    sources:
+      - path: PocketboxTests
+      - path: Pocketbox/Recipes/RecipeManifest.swift
+      - path: Pocketbox/Support/Formatting.swift
+      - path: Pocketbox/Terminal/ShellState.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pocketbox.tests
+        SWIFT_STRICT_CONCURRENCY: complete
+
+schemes:
+  Pocketbox:
+    build:
+      targets:
+        Pocketbox: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - PocketboxTests
+    archive:
+      config: Release

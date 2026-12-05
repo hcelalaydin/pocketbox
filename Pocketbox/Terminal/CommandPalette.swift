@@ -1,0 +1,165 @@
+import SwiftUI
+
+/// ⌘K: search every action, recipe, snippet and tab from one field.
+struct CommandPalette: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private struct Item: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String?
+        let symbol: String
+        let section: String
+        let action: () -> Void
+    }
+
+    private var items: [Item] {
+        var items: [Item] = []
+        let session = model.sessions.selected
+        items.append(Item(id: "new", title: "New Tab", subtitle: "⌘T", symbol: "plus", section: "Actions") { model.newTab() })
+        if let session {
+            items.append(Item(id: "ctrlc", title: "Interrupt current command", subtitle: "Ctrl-C", symbol: "stop.circle", section: "Actions") { session.interrupt() })
+            items.append(Item(id: "clear", title: "Clear screen", subtitle: "clear", symbol: "eraser", section: "Actions") { session.run("clear") })
+            items.append(Item(id: "restart", title: "Restart shell in this tab", subtitle: nil, symbol: "arrow.clockwise", section: "Actions") { session.restart() })
+            items.append(Item(id: "close", title: "Close tab", subtitle: "⌘W", symbol: "xmark", section: "Actions") { model.sessions.close(session) })
+        }
+        items.append(Item(id: "bigger", title: "Bigger text", subtitle: "⌘+", symbol: "textformat.size.larger", section: "Actions") { model.sessionRequestsFontSizeChange(1) })
+        items.append(Item(id: "smaller", title: "Smaller text", subtitle: "⌘-", symbol: "textformat.size.smaller", section: "Actions") { model.sessionRequestsFontSizeChange(-1) })
+        for port in model.ports.ports {
+            items.append(Item(id: "port\(port.port)", title: "Open localhost:\(port.port) in Safari", subtitle: port.hint, symbol: "safari", section: "Servers") { model.open(port.localURL) })
+        }
+        for (index, tab) in model.sessions.sessions.enumerated() {
+            items.append(Item(id: "tab\(tab.id)", title: tab.title, subtitle: "⌘\(index + 1)", symbol: "rectangle.on.rectangle", section: "Tabs") {
+                model.sessions.selectedID = tab.id
+                model.tab = .terminal
+            })
+        }
+        if let session {
+            for snippet in model.snippets.snippets {
+                items.append(Item(id: "snip\(snippet.id)", title: snippet.title, subtitle: snippet.command, symbol: "bolt", section: "Snippets") {
+                    session.send(text: snippet.command + (snippet.runImmediately ? "\r" : ""))
+                    model.tab = .terminal
+                })
+            }
+        }
+        for recipe in model.recipes.recipes {
+            items.append(Item(id: "recipe\(recipe.id)", title: "Run recipe: \(recipe.name)", subtitle: recipe.summary, symbol: recipe.icon, section: "Recipes") { model.run(recipe: recipe) })
+        }
+        for tab in AppModel.Tab.allCases {
+            items.append(Item(id: "go\(tab.rawValue)", title: "Go to \(tab.rawValue.capitalized)", subtitle: nil, symbol: "arrow.right.circle", section: "Navigate") { model.tab = tab })
+        }
+        return items
+    }
+
+    private var filtered: [Item] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return items }
+        return items.filter { item in
+            item.title.lowercased().contains(q) || (item.subtitle?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let groups = Dictionary(grouping: filtered, by: \.section)
+                ForEach(["Actions", "Servers", "Tabs", "Snippets", "Recipes", "Navigate"], id: \.self) { section in
+                    if let entries = groups[section], !entries.isEmpty {
+                        Section(section) {
+                            ForEach(entries) { item in
+                                Button {
+                                    dismiss()
+                                    item.action()
+                                } label: {
+                                    Label {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.title).foregroundStyle(.primary).lineLimit(1)
+                                            if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                            }
+                                        }
+                                    } icon: {
+                                        Image(systemName: item.symbol)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Type a command, recipe or snippet")
+            .navigationTitle("Command Palette")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+            .overlay {
+                if filtered.isEmpty { ContentUnavailableView.search(text: query) }
+            }
+        }
+    }
+}
+
+/// Add, edit and reorder snippets.
+struct SnippetsEditor: View {
+    @Environment(AppModel.self) private var model
+    @State private var editing: SnippetStore.Snippet?
+
+    var body: some View {
+        List {
+            ForEach(model.snippets.snippets) { snippet in
+                Button { editing = snippet } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(snippet.title).foregroundStyle(.primary)
+                        Text(snippet.command).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+            }
+            .onDelete { model.snippets.remove(at: $0) }
+            .onMove { model.snippets.move(from: $0, to: $1) }
+        }
+        .navigationTitle("Snippets")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { editing = SnippetStore.Snippet(title: "", command: "") } label: { Label("Add", systemImage: "plus") }
+            }
+            ToolbarItem(placement: .secondaryAction) { EditButton() }
+        }
+        .sheet(item: $editing) { snippet in
+            SnippetForm(snippet: snippet) { model.snippets.upsert($0) }
+        }
+    }
+}
+
+struct SnippetForm: View {
+    @State var snippet: SnippetStore.Snippet
+    let onSave: (SnippetStore.Snippet) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Title", text: $snippet.title)
+                TextField("Command", text: $snippet.command, axis: .vertical)
+                    .font(.body.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .lineLimit(2...6)
+                Toggle("Press Return after typing", isOn: $snippet.runImmediately)
+            }
+            .navigationTitle(snippet.title.isEmpty ? "New Snippet" : snippet.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if snippet.title.isEmpty { snippet.title = snippet.command }
+                        onSave(snippet)
+                        dismiss()
+                    }
+                    .disabled(snippet.command.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,69 @@
+# Pocketbox
+
+A local Alpine Linux workspace for iPhone and iPad. Install an AI coding CLI (Claude Code, Codex) with your own account, let it write code, install packages and run dev servers, and open those servers in Safari. Everything runs inside the app's sandbox, on the device, with no JIT.
+
+Pocketbox is a SwiftUI app on top of the [ios-linuxkit](https://github.com/rcarmo/ios-linuxkit) AArch64 user-mode Linux runtime (a fork of iSH). It is free software under the GPLv3; see [LICENSE](LICENSE) and [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## What it does
+
+- **Terminal**: native renderer (SwiftTerm), tabs, a key bar with Esc, Tab, sticky Ctrl/Alt, arrows and long-press alternates, a ⌘K command palette, snippets, pinch-to-zoom, hardware keyboard shortcuts (⌘T, ⌘W, ⌘1 to ⌘9, ⌘+/⌘-), six themes, JetBrains Mono Nerd Font.
+- **Knows what is happening in each tab**: a spinner while a command runs, a progress card when a program reports progress (OSC 9;4), "finished after 2m 13s" toasts and notifications when you are elsewhere, tab titles from the working directory.
+- **Dev servers**: listening ports are detected automatically. A toast offers "Open in Safari"; the Dashboard lists them with Copy URL and a QR code for Wi-Fi access.
+- **Sign-in flows work**: `open`, `xdg-open` and `$BROWSER` inside Linux ask to open Safari, so `claude` and `codex` logins open the right page.
+- **Files**: `~/projects` is a real folder visible in the iOS Files app. The Files tab can import, export, zip, rename, edit code with a plain-text editor, Quick Look, drag and drop on iPad, and "Open Terminal Here".
+- **Recipes**: one-tap, fully visible and editable shell scripts: Claude Code (official apk repo, key checked by SHA-256), Codex, Node + Vite, Python + FastAPI, static site, essentials, git identity + SSH key, update everything, Doctor.
+- **Dashboard**: status, servers, memory and storage, process list with stop/kill, background mode, snapshots, system console.
+- **Background**: optional Session Journal (low-accuracy location keeps Linux alive while you use Safari; it records where sessions ran, on device only), and on iOS 26 "Keep Running in Background" for a busy tab.
+- **Snapshots**: export the whole Linux system as `.tar.gz` (also visible in Files), import, restore on next launch.
+- **Environment and secrets**: variables for every new tab; secret values live in the Keychain.
+- **Stability**: back-pressure on terminal output, the main thread never waits on a kernel lock, crash-safe rootfs import (staging folder, atomic move), last kernel failure reported on the next launch, rootfs pinned by SHA-256.
+
+## Build
+
+Requirements: Xcode 26 or newer, Homebrew, and `brew install meson ninja xcodegen`.
+
+```sh
+git clone --recurse-submodules <this repo>
+cd IOS-Container-App
+xcodegen generate
+open Pocketbox.xcodeproj
+```
+
+The first build compiles the Linux runtime (Meson + Ninja, about 2 minutes) and downloads the Alpine minirootfs once into `Vendor/cache/` (verified by SHA-256 on every build). In Xcode, accept "Trust & Enable" for the SwiftTerm package plugin once.
+
+Command-line build for the Simulator:
+
+```sh
+xcodebuild -project Pocketbox.xcodeproj -scheme Pocketbox \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  -skipPackagePluginValidation build
+```
+
+To install on your own iPhone, see [docs/SETUP.md](docs/SETUP.md).
+
+## Layout
+
+```
+Pocketbox/
+  App/          entry point, AppModel (state + session callbacks), tabs
+  Runtime/      PBRuntime.{h,m}: the only code that touches the kernel; boot, guest files
+  Terminal/     sessions, stream scanner, key bar, palette, snippets, themes
+  Dashboard/    status, ports, processes, journal, snapshots
+  Files/        browser and editor
+  Recipes/      manifest parser, store, catalog UI
+  KeepAlive/    Session Journal, continued processing, notifications
+  Onboarding/  Settings/  Help/  Support/
+  Resources/Recipes/   bundled recipe scripts
+scripts/        build-runtime.sh, bundle-rootfs.sh, make-icon.swift
+Vendor/ios-linuxkit    runtime (git submodule, GPLv3)
+docs/           decisions, spike report, setup, App Review kit
+```
+
+## Tests
+
+```sh
+xcodebuild test -project Pocketbox.xcodeproj -scheme Pocketbox \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -skipPackagePluginValidation
+```
+
+Unit tests cover the terminal stream scanner (OSC parsing across chunk boundaries), shell activity tracking, the recipe header parser and formatting helpers.

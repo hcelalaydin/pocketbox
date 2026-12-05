@@ -1,0 +1,3 @@
+[submodule "Vendor/ios-linuxkit"]
+	path = Vendor/ios-linuxkit
+	url = https://github.com/rcarmo/ios-linuxkit

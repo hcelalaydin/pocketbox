@@ -1,0 +1,68 @@
+#!/bin/sh
+# name: Claude Code
+# summary: Anthropic's AI coding agent, installed from its official signed apk repository. You sign in with your own Claude account.
+# category: AI coding
+# icon: sparkles
+# size: about 100 MB download
+# network: yes
+# order: 10
+# runs: apk add bash curl git ripgrep less
+# runs: download the repository key and check its SHA-256
+# runs: add https://downloads.claude.ai/claude-code/apk/stable to /etc/apk/repositories
+# runs: apk add claude-code (falls back to npm if that fails)
+# ---
+set -e
+. /opt/pocketbox/recipes/lib.sh
+PB_STEPS=5
+
+# From the official setup guide (code.claude.com/docs/en/setup).
+KEY_URL=https://downloads.claude.ai/keys/claude-code.rsa.pub
+KEY_SHA256=395759c1f7449ef4cdef305a42e820f3c766d6090d142634ebdb049f113168b6
+REPO=https://downloads.claude.ai/claude-code/apk/stable
+
+pb_step "Checking the internet connection"
+pb_need_net
+
+pb_step "Installing bash, curl, git and ripgrep"
+pb_apk bash curl git ripgrep less ca-certificates
+
+pb_step "Adding the official Claude Code repository"
+tmp=$(mktemp)
+curl -fsSL -o "$tmp" "$KEY_URL" || pb_fail "Could not download the repository key"
+actual=$(sha256sum "$tmp" | cut -d ' ' -f 1)
+if [ "$actual" != "$KEY_SHA256" ]; then
+    rm -f "$tmp"
+    pb_fail "The repository key does not match its published fingerprint. Nothing was installed."
+fi
+mv "$tmp" /etc/apk/keys/claude-code.rsa.pub
+grep -qxF "$REPO" /etc/apk/repositories || echo "$REPO" >> /etc/apk/repositories
+pb_info "Key verified ($KEY_SHA256)"
+
+pb_step "Installing Claude Code"
+apk update >/dev/null 2>&1 || true
+if ! apk add --no-progress claude-code; then
+    pb_info "The apk package did not install. Trying the npm package instead."
+    pb_apk nodejs npm
+    npm install -g @anthropic-ai/claude-code@latest || pb_fail "Could not install Claude Code"
+fi
+
+pb_step "Checking that it starts"
+mkdir -p "$HOME/projects"
+claude --version || pb_fail "Claude Code is installed but did not start. Run the Doctor recipe and share its output."
+
+pb_done "Claude Code is ready"
+cat <<'MSG'
+
+Next steps
+  mkdir -p ~/projects/my-app
+  cd ~/projects/my-app
+  claude
+
+Choose a sign-in method. Pocketbox asks
+to open the sign-in page in Safari. If a
+code appears, copy it, come back and
+paste it here (long-press, Paste).
+
+Update later:
+  apk update && apk upgrade claude-code
+MSG

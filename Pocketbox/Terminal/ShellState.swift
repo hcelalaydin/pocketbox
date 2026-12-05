@@ -1,0 +1,172 @@
+import Foundation
+
+/// Events the app cares about, found in a guest terminal's output stream.
+nonisolated enum TerminalStreamEvent: Equatable, Sendable {
+    /// OSC 133;A: the shell is about to draw a prompt (previous command finished).
+    case promptStart
+    /// OSC 133;B: the prompt is drawn; the user is typing a command.
+    case promptEnd
+    /// OSC 6464;open;<url>: a guest program asked to open a URL.
+    case openURL(String)
+    /// DECCKM (ESC [ ? 1 h / l): arrow keys must use SS3 (application) or CSI form.
+    case applicationCursor(Bool)
+}
+
+/// Incremental scanner for the output of a guest terminal. It is fed raw
+/// chunks (which can split escape sequences anywhere), reports events, and
+/// returns the bytes to pass on to the terminal emulator with private
+/// Pocketbox sequences removed. Everything else is passed through untouched.
+nonisolated struct TerminalStreamScanner: Sendable {
+    private enum State: Sendable { case ground, escape, csi, osc, oscEscape }
+
+    private var state: State = .ground
+    private var sequence: [UInt8] = []   // bytes of the sequence being collected (after ESC)
+    private static let maxSequence = 8192
+
+    init() {}
+
+    mutating func scan(_ input: some Collection<UInt8>) -> (output: [UInt8], events: [TerminalStreamEvent]) {
+        var output: [UInt8] = []
+        output.reserveCapacity(input.count)
+        var events: [TerminalStreamEvent] = []
+
+        for byte in input {
+            switch state {
+            case .ground:
+                if byte == 0x1B {
+                    state = .escape
+                    sequence = []
+                } else {
+                    output.append(byte)
+                }
+            case .escape:
+                sequence.append(byte)
+                if byte == UInt8(ascii: "]") {
+                    state = .osc
+                } else if byte == UInt8(ascii: "[") {
+                    state = .csi
+                } else {
+                    flush(&output)
+                }
+            case .csi:
+                sequence.append(byte)
+                if (0x40...0x7E).contains(byte) {
+                    if let event = Self.csiEvent(sequence) { events.append(event) }
+                    flush(&output)
+                } else if sequence.count > 64 {
+                    flush(&output)
+                }
+            case .osc:
+                if byte == 0x07 {
+                    finishOSC(&output, &events, terminator: [0x07])
+                } else if byte == 0x1B {
+                    state = .oscEscape
+                } else {
+                    sequence.append(byte)
+                    if sequence.count > Self.maxSequence { flush(&output) }
+                }
+            case .oscEscape:
+                if byte == UInt8(ascii: "\\") {
+                    finishOSC(&output, &events, terminator: [0x1B, UInt8(ascii: "\\")])
+                } else {
+                    // Not a string terminator: emit what we had and restart on this ESC.
+                    sequence.append(0x1B)
+                    flush(&output)
+                    state = .escape
+                    sequence = [byte]
+                    if byte == UInt8(ascii: "]") { state = .osc } else if byte == UInt8(ascii: "[") { state = .csi } else { flush(&output) }
+                }
+            }
+        }
+        return (output, events)
+    }
+
+    private mutating func flush(_ output: inout [UInt8]) {
+        output.append(0x1B)
+        output.append(contentsOf: sequence)
+        sequence = []
+        state = .ground
+    }
+
+    private mutating func finishOSC(_ output: inout [UInt8], _ events: inout [TerminalStreamEvent], terminator: [UInt8]) {
+        // sequence = "]" + payload
+        let payload = sequence.dropFirst()
+        let text = String(decoding: payload, as: UTF8.self)
+        var swallow = false
+        if text.hasPrefix("6464;") {
+            swallow = true
+            let parts = text.split(separator: ";", maxSplits: 2, omittingEmptySubsequences: false)
+            if parts.count == 3, parts[1] == "open" {
+                let url = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !url.isEmpty { events.append(.openURL(url)) }
+            }
+        } else if text.hasPrefix("133;") {
+            let kind = text.dropFirst(4).prefix(1)
+            if kind == "A" { events.append(.promptStart) }
+            if kind == "B" { events.append(.promptEnd) }
+        }
+        if !swallow {
+            output.append(0x1B)
+            output.append(contentsOf: sequence)
+            output.append(contentsOf: terminator)
+        }
+        sequence = []
+        state = .ground
+    }
+
+    private static func csiEvent(_ sequence: [UInt8]) -> TerminalStreamEvent? {
+        // sequence = "[" params final
+        guard sequence.count >= 4, sequence[1] == UInt8(ascii: "?"),
+              let final = sequence.last, final == UInt8(ascii: "h") || final == UInt8(ascii: "l") else { return nil }
+        let params = String(decoding: sequence[2..<(sequence.count - 1)], as: UTF8.self).split(separator: ";")
+        guard params.contains("1") else { return nil }
+        return .applicationCursor(final == UInt8(ascii: "h"))
+    }
+}
+
+/// Tracks whether a shell is idle at a prompt or running a command, using the
+/// prompt marks above plus the Return key typed at the prompt.
+nonisolated struct ShellActivity: Equatable, Sendable {
+    enum State: Equatable, Sendable {
+        case unknown
+        case atPrompt
+        case running(since: Date)
+    }
+
+    private(set) var state: State = .unknown
+    /// Set when a command that ran at least `reportThreshold` seconds finishes.
+    private(set) var lastFinished: (duration: TimeInterval, at: Date)?
+    var reportThreshold: TimeInterval = 10
+
+    init() {}
+
+    static func == (lhs: ShellActivity, rhs: ShellActivity) -> Bool { lhs.state == rhs.state }
+
+    var isBusy: Bool { if case .running = state { true } else { false } }
+
+    /// Returns the duration of a command that just finished, if it was long enough to report.
+    mutating func handle(_ event: TerminalStreamEvent, now: Date = Date()) -> TimeInterval? {
+        switch event {
+        case .promptStart:
+            defer { state = .atPrompt }
+            if case .running(let since) = state {
+                let duration = now.timeIntervalSince(since)
+                if duration >= reportThreshold {
+                    lastFinished = (duration, now)
+                    return duration
+                }
+            }
+        case .promptEnd:
+            state = .atPrompt
+        default:
+            break
+        }
+        return nil
+    }
+
+    /// The user typed into the terminal. A Return at the prompt starts a command.
+    mutating func userTyped(_ bytes: some Collection<UInt8>, now: Date = Date()) {
+        guard state == .atPrompt, bytes.contains(0x0D) || bytes.contains(0x0A) else { return }
+        state = .running(since: now)
+    }
+}
