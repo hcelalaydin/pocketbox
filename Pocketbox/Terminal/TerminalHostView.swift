@@ -18,14 +18,7 @@ struct TerminalHostView: UIViewRepresentable {
 
     func updateUIView(_ container: TerminalContainerView, context: Context) {
         container.backgroundColor = TerminalTheme.uiColor(model.appearance.theme.background)
-        let view = session.terminalView
-        let wantsKeyBar = !(model.hardwareKeyboardConnected && model.appearance.hideKeyBarWithKeyboard)
-        let hasKeyBar = view.inputAccessoryView is KeyBarHostView
-        if wantsKeyBar != hasKeyBar {
-            view.inputAccessoryView = wantsKeyBar ? KeyBarHostView(session: session, model: model) : nil
-            if view.isFirstResponder { view.reloadInputViews() }
-        }
-        container.show(view, focus: focus, reclaim: context.coordinator.lastToken != reclaimToken)
+        container.show(session.terminalView, focus: focus, reclaim: context.coordinator.lastToken != reclaimToken)
         context.coordinator.lastToken = reclaimToken
     }
 
@@ -38,6 +31,7 @@ struct TerminalHostView: UIViewRepresentable {
 
 final class TerminalContainerView: UIView {
     private weak var current: TerminalView?
+    private var wantsFocus = false
     private let placeholder = UIButton(configuration: .gray())
 
     override init(frame: CGRect) {
@@ -54,6 +48,7 @@ final class TerminalContainerView: UIView {
         placeholder.isHidden = true
         placeholder.addAction(UIAction { [weak self] _ in
             guard let self, let view = self.current else { return }
+            self.wantsFocus = true
             self.attach(view, focus: true)
         }, for: .primaryActionTriggered)
         addSubview(placeholder)
@@ -67,10 +62,10 @@ final class TerminalContainerView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ view: TerminalView, focus: Bool, reclaim: Bool) {
+        let requestFocus = focus && (!wantsFocus || reclaim)
+        wantsFocus = focus
         if current === view && view.superview === self {
-            if focus && !view.isFirstResponder && window?.isKeyWindow == true {
-                DispatchQueue.main.async { _ = view.becomeFirstResponder() }
-            }
+            if requestFocus { focusTerminal(view) }
             return
         }
         if current !== view || reclaim || view.superview == nil {
@@ -89,12 +84,19 @@ final class TerminalContainerView: UIView {
             view.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 4),
             view.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -4),
             view.topAnchor.constraint(equalTo: topAnchor),
-            view.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+            // SwiftUI reserves space for the keyboard and the key bar before sizing this view.
+            view.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         current = view
         placeholder.isHidden = true
-        if focus {
-            DispatchQueue.main.async { _ = view.becomeFirstResponder() }
+        if focus { focusTerminal(view) }
+    }
+
+    private func focusTerminal(_ view: TerminalView) {
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self, let view, self.wantsFocus, view.superview === self,
+                  self.window?.isKeyWindow == true, !view.isFirstResponder else { return }
+            _ = view.becomeFirstResponder()
         }
     }
 
@@ -105,26 +107,19 @@ final class TerminalContainerView: UIView {
     }
 }
 
-/// Wraps the SwiftUI key bar so it can be a terminal's inputAccessoryView.
-final class KeyBarHostView: UIInputView {
-    private let host: UIHostingController<KeyBar>
+/// Publishes UIKit keyboard focus so SwiftUI can lay out the terminal key bar.
+final class SessionTerminalView: TerminalView {
+    var keyboardFocusChanged: ((Bool) -> Void)?
 
-    init(session: TerminalSession, model: AppModel) {
-        host = UIHostingController(rootView: KeyBar(session: session, model: model))
-        super.init(frame: CGRect(x: 0, y: 0, width: 400, height: 48), inputViewStyle: .keyboard)
-        allowsSelfSizing = true
-        host.view.backgroundColor = .clear
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.leadingAnchor.constraint(equalTo: leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: trailingAnchor),
-            host.view.topAnchor.constraint(equalTo: topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: bottomAnchor),
-            host.view.heightAnchor.constraint(equalToConstant: 48),
-        ])
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        keyboardFocusChanged?(true)
+        return true
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        keyboardFocusChanged?(false)
+        return true
+    }
 }

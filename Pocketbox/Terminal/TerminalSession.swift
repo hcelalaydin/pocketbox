@@ -44,6 +44,7 @@ final class TerminalSession: NSObject, Identifiable {
     private(set) var progress: Progress?
     var pendingURL: URL?
     var hasUnseenOutput = false
+    private(set) var hasKeyboardFocus = false
     /// On screen in some window.
     var isVisible = false { didSet { if isVisible { hasUnseenOutput = false } } }
 
@@ -63,8 +64,14 @@ final class TerminalSession: NSObject, Identifiable {
         self.startDirectory = startDirectory
         self.environment = environment
         self.extraEnvironment = extraEnvironment
-        terminalView = TerminalView(frame: CGRect(x: 0, y: 0, width: 600, height: 400), font: appearance.uiFont)
+        let view = SessionTerminalView(frame: CGRect(x: 0, y: 0, width: 600, height: 400), font: appearance.uiFont)
+        terminalView = view
         super.init()
+        // The key bar is part of the screen layout, so it reserves room above the keyboard.
+        view.inputAccessoryView = nil
+        view.keyboardFocusChanged = { [weak self] focused in
+            self?.hasKeyboardFocus = focused
+        }
         terminalView.terminalDelegate = self
         terminalView.optionAsMetaKey = appearance.optionAsMeta
         terminalView.autocorrectionType = .no

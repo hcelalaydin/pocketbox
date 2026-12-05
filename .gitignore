@@ -5,3 +5,6 @@ DerivedData/
 *.xcworkspace/xcuserdata/
 Vendor/cache/
 /Pocketbox.xcodeproj/
+
+# Personal signing (team id, bundle id)
+Config/Signing.local.xcconfig

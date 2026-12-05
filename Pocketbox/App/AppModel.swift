@@ -268,6 +268,12 @@ final class AppModel {
                 self.consentRequest = nil
                 continuation.resume(returning: allowed)
             }
+            // Unanswered questions count as "Don't Allow", so a program cannot
+            // keep the app waiting forever.
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(120))
+                if let request = self?.consentRequest, request.id == id { request.reply(false) }
+            }
         }
     }
 

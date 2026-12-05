@@ -6,6 +6,7 @@ import UIKit
 struct KeyBar: View {
     let session: TerminalSession
     let model: AppModel
+    let isVisible: Bool
     @State private var ctrl = false
     @State private var alt = false
     @State private var showSnippets = false
@@ -68,6 +69,10 @@ struct KeyBar: View {
         }
         .frame(height: 48)
         .background(.bar)
+        .frame(height: isVisible ? 48 : 0)
+        .clipped()
+        .allowsHitTesting(isVisible)
+        .accessibilityHidden(!isVisible)
         .onChange(of: ctrl) { _, on in session.terminalView.controlModifier = on }
         .task(id: ctrl) {
             // A key typed on the software keyboard consumes SwiftTerm's Ctrl; mirror that here.

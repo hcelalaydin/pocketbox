@@ -16,6 +16,12 @@ struct TerminalScreen: View {
                 TabStrip()
                 Divider()
                 content
+                if let focused {
+                    KeyBar(session: focused, model: model,
+                           isVisible: focused.hasKeyboardFocus
+                               && !(model.hardwareKeyboardConnected && model.appearance.hideKeyBarWithKeyboard))
+                        .id(focused.id)
+                }
             }
             .background(model.appearance.theme.backgroundColor)
             .navigationTitle(focused?.title ?? "Terminal")
@@ -191,12 +197,11 @@ struct TerminalPane: View {
                 .contentShape(.rect)
                 .onTapGesture { scene.focusedPane = pane }
             }
-            ZStack(alignment: .top) {
-                TerminalHostView(session: session, model: model, focus: isFocused, reclaimToken: scene.reclaimToken)
-                    .id(session.id)
-                    .ignoresSafeArea(.container, edges: .bottom)
-                StatusCards(session: session)
-            }
+            TerminalHostView(session: session, model: model,
+                             focus: isFocused && scene.tab == .terminal, reclaimToken: scene.reclaimToken)
+                .id(session.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) { StatusCards(session: session) }
         }
         .overlay {
             if split && isFocused {

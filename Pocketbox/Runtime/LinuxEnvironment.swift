@@ -164,7 +164,12 @@ final class LinuxEnvironment {
         let mount = Self.projectsMountPoint
         if path == mount { return AppPaths.projects }
         guard path.hasPrefix(mount + "/") else { return nil }
-        return AppPaths.projects.appending(path: String(path.dropFirst(mount.count + 1)))
+        // The path comes from terminal output (OSC 7), so a program controls it:
+        // no "." or ".." components, and no links leading out of Projects.
+        let components = path.dropFirst(mount.count + 1).split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        let url = AppPaths.projects.appending(path: components.joined(separator: "/"))
+        return AppPaths.isInside(url, root: AppPaths.projects) ? url : nil
     }
 
     func guestPath(forHostURL url: URL) -> String? {

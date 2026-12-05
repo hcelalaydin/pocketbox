@@ -412,12 +412,25 @@ static void pb_progress_trampoline(void *cookie, double progress, const char *me
             *error = PBError(PBRuntimeErrorImportFailed, [NSString stringWithFormat:@"Could not unpack the Linux system: %@ (line %d)", message, err.line]);
         return NO;
     }
-    // Only a complete import ever becomes visible under the final name.
-    [fm removeItemAtURL:directory error:nil];
+    // Only a complete import ever becomes visible under the final name, and the
+    // previous system is only deleted once the new one is in place.
+    NSURL *previous = nil;
+    if ([fm fileExistsAtPath:directory.path]) {
+        previous = [directory.URLByDeletingLastPathComponent
+                    URLByAppendingPathComponent:[NSString stringWithFormat:@".previous-%@", NSUUID.UUID.UUIDString]];
+        if (![fm moveItemAtURL:directory toURL:previous error:error]) {
+            [fm removeItemAtURL:staging error:nil];
+            return NO;
+        }
+    }
     if (![fm moveItemAtURL:staging toURL:directory error:error]) {
         [fm removeItemAtURL:staging error:nil];
+        if (previous)
+            [fm moveItemAtURL:previous toURL:directory error:nil]; // put the old system back
         return NO;
     }
+    if (previous)
+        [fm removeItemAtURL:previous error:nil];
     return YES;
 }
 

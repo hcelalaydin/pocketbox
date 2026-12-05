@@ -32,6 +32,14 @@ nonisolated enum AppPaths {
     static var bundledRootArchive: URL? { Bundle.main.url(forResource: "root", withExtension: "tar.gz") }
 
     @discardableResult
+    /// True when `url`, after resolving links and "..", is `root` or inside it.
+    /// Linux can create links in ~/projects that point at other app data.
+    static func isInside(_ url: URL, root: URL) -> Bool {
+        let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let target = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return target == base || target.hasPrefix(base + "/")
+    }
+
     static func ensure(_ url: URL) -> URL {
         if !fileManager.fileExists(atPath: url.path) {
             try? fileManager.createDirectory(at: url, withIntermediateDirectories: true)

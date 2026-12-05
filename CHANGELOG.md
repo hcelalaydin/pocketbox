@@ -9,6 +9,9 @@
 - In-app browser (Safari sheet) for links and sign-ins; links from programs open directly.
 - App Store readiness (audit against the October 2026 guidelines): privacy manifest; App Store build opens your own servers in Safari and has no preview pane; Linux programs must ask before scanning the network; AI tool recipes explain what they send and ask before installing; correct encryption declaration; no unused camera purpose string; review notes rewritten.
 - Fix: "Stop background running" defaulted to Never instead of 4 hours.
+- Codex works: runtime now has `/proc/sys/kernel/random/boot_id`, real process start times, a Linux-format `/proc/stat` and `prctl(PR_SET_PDEATHSIG)`; Codex runs without its bubblewrap sandbox (`/etc/codex/config.toml`), since Linux is already inside the app sandbox.
+- Security fixes from a code review (docs/review/SECURITY_REVIEW.md): bounded archive names on restore, reversible system restore, link-safe and size-limited Linux bridge, consent questions time out, Show in Files and links stay inside Projects, clipboard no longer rewritten by readers, journal records nothing while off, Swift packages pinned.
+- Terminal: key bar is part of the layout above the keyboard; fixes the blank terminal on iOS 27 and the keyboard reopening by itself.
 
 ## 0.1.0
 

@@ -25,6 +25,20 @@ for tool in meson ninja; do
 done
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# Our fixes to the runtime live in scripts/patches/ios-linuxkit and are applied
+# to the submodule's working tree once (skipped when already applied).
+for patch in "$SRCROOT/scripts/patches/ios-linuxkit/"*.patch; do
+    [[ -e "$patch" ]] || continue
+    if git -C "$vendor" apply --reverse --check "$patch" >/dev/null 2>&1; then
+        continue
+    fi
+    if ! git -C "$vendor" apply "$patch"; then
+        echo "error: could not apply $(basename "$patch") to Vendor/ios-linuxkit" >&2
+        exit 1
+    fi
+    echo "Applied $(basename "$patch")"
+done
+
 export SRCROOT="$vendor"
 export MESON_BUILD_DIR="$RUNTIME_BUILD_DIR/meson"
 export ARCHS=arm64

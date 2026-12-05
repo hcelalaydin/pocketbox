@@ -35,6 +35,7 @@ nonisolated enum GuestFiles {
         add("/usr/local/bin/ifconfig", ifconfigScript, mode: 0o755)
         add("/usr/local/bin/ip", ipScript, mode: 0o755)
         add("/etc/claude-code/CLAUDE.md", claudeGuide)
+        add("/etc/codex/config.toml", codexSystemConfig)
         return (files, modes)
     }
 
@@ -69,6 +70,9 @@ nonisolated enum GuestFiles {
     if command -v nano >/dev/null 2>&1; then export EDITOR="${EDITOR:-nano}"; else export EDITOR="${EDITOR:-vi}"; fi
     export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"
     export npm_config_prefix="${npm_config_prefix:-$HOME/.npm-global}"
+    # Codex's bundled OpenSSL can select ARM SVE instructions the guest cannot run.
+    # Use its portable implementation for Codex and leave other tools' environment alone.
+    codex() { OPENSSL_armcap=0 command codex "$@"; }
     # iOS has no raw sockets: make nmap use connect() scans instead of failing.
     export NMAP_UNPRIVILEGED=1
 
@@ -97,6 +101,19 @@ nonisolated enum GuestFiles {
     fi
 
     """#
+
+    /// Codex's lowest-priority config layer; ~/.codex/config.toml and command-line
+    /// flags still override it. Codex's own sandbox needs Linux user namespaces
+    /// (bubblewrap), which do not exist under iOS; Pocketbox already confines all
+    /// of Linux to the app's sandbox.
+    static let codexSystemConfig = """
+    # Written by Pocketbox at every start. Your ~/.codex/config.toml overrides it.
+    # Codex's command sandbox (bubblewrap) needs Linux namespaces, which iOS does
+    # not offer, so every command would fail. Linux here already runs inside the
+    # iOS app sandbox: it cannot reach anything outside Pocketbox.
+    sandbox_mode = "danger-full-access"
+
+    """
 
     static let gitconfig = """
     # Pocketbox: ~/projects lives on the iOS side, so its owner differs from

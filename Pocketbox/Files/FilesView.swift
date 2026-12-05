@@ -327,10 +327,21 @@ struct FolderView<Header: View>: View {
     }
 
     private func open(_ entry: FileEntry) {
+        guard allowsAccess(entry) else { return }
         if entry.isTextLike { editing = entry } else { previewURL = entry.url }
     }
 
+    /// Links in Projects may come from Linux and point at other app data; only
+    /// follow those that stay inside Projects.
+    private func allowsAccess(_ entry: FileEntry) -> Bool {
+        guard entry.isSymlink, !readOnly else { return true }
+        if AppPaths.isInside(entry.url, root: AppPaths.projects) { return true }
+        model.showToast("This link points outside Projects, so Pocketbox does not open it.", symbol: "lock")
+        return false
+    }
+
     private func share(_ entry: FileEntry) {
+        guard allowsAccess(entry) else { return }
         sharing = entry.isDirectory ? zip(entry.url) : entry.url
     }
 

@@ -37,7 +37,12 @@ final class SessionJournal {
 
     private(set) var entries: [Entry] = []
     @ObservationIgnored var currentLocation: CLLocation?
+    /// The journal is opt-in: nothing is recorded while it is off.
+    @ObservationIgnored var isEnabled = false
     private let limit = 2000
+    /// One writer at a time, in order, so a cleared journal cannot be
+    /// overwritten by an older save that finishes later.
+    nonisolated private static let saveQueue = DispatchQueue(label: "pocketbox.journal.save", qos: .utility)
 
     init() {
         if let data = try? Data(contentsOf: AppPaths.journal),
@@ -47,6 +52,7 @@ final class SessionJournal {
     }
 
     func record(_ kind: Entry.Kind, _ detail: String) {
+        guard isEnabled else { return }
         var entry = Entry(date: Date(), kind: kind, detail: detail)
         if let location = currentLocation, location.horizontalAccuracy >= 0,
            Date().timeIntervalSince(location.timestamp) < 30 * 60 {
@@ -65,7 +71,7 @@ final class SessionJournal {
 
     private func save() {
         let snapshot = entries
-        Task.detached(priority: .utility) {
+        Self.saveQueue.async {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: AppPaths.journal, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }

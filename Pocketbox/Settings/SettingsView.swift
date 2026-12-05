@@ -52,7 +52,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Network")
                 } footer: {
-                    Text("Linux uses this device's network directly: SSH, ping, nmap -sT, and servers other devices can reach. iOS asks once for Local Network access; if scans find nothing, check it in Settings. When a Linux program asks to scan the network, Pocketbox asks you first.")
+                    Text("Linux uses this device's network directly: SSH, ping, nmap -sT, and servers other devices can reach. iOS asks once for Local Network access; if scans find nothing, check it in Settings. Pocketbox asks you before its scan commands (pocketbox-lan-scan, pocketbox-discover) list your devices. Other Linux tools, such as nmap or ssh, use the network directly, like any app.")
                 }
 
                 Section {

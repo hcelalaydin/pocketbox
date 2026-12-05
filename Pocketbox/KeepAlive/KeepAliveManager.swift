@@ -30,6 +30,7 @@ final class KeepAliveManager: NSObject {
     var journalEnabled: Bool {
         didSet {
             UserDefaults.standard.set(journalEnabled, forKey: "keepalive.journal")
+            journal.isEnabled = journalEnabled
             journalEnabled ? beginIfPossible() : endLocation()
         }
     }
@@ -53,7 +54,9 @@ final class KeepAliveManager: NSObject {
 
     init(journal: SessionJournal) {
         self.journal = journal
-        journalEnabled = UserDefaults.standard.bool(forKey: "keepalive.journal")
+        let enabled = UserDefaults.standard.bool(forKey: "keepalive.journal")
+        journalEnabled = enabled
+        journal.isEnabled = enabled
         // integer(forKey:) would read a missing value as 0, which is .never.
         autoStop = (UserDefaults.standard.object(forKey: "keepalive.autostop") as? Int).flatMap(AutoStop.init) ?? .fourHours
         authorization = manager.authorizationStatus
@@ -99,6 +102,7 @@ final class KeepAliveManager: NSObject {
         manager.stopUpdatingLocation()
         manager.allowsBackgroundLocationUpdates = false
         isUpdatingLocation = false
+        journal.currentLocation = nil // no stale position on later entries
     }
 
     // MARK: App lifecycle

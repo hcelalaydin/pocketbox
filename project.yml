@@ -8,6 +8,9 @@ options:
   # scripts/build-runtime.sh always builds the runtime optimised for arm64,
   # whatever configuration the app itself is built in.
   defaultConfig: Debug
+  # Pin every Swift package (also the ones SwiftTerm pulls in): the generated
+  # project is not committed, so keep its lock file at the repo root.
+  postGenCommand: mkdir -p Pocketbox.xcodeproj/project.xcworkspace/xcshareddata/swiftpm && cp Package.resolved Pocketbox.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
 projectReferences:
   LibArchive:
@@ -21,7 +24,6 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
     ARCHS: arm64
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
@@ -33,6 +35,10 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "18.2"
+    # Team and bundle id: Config/Signing.local.xcconfig (not committed).
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
     sources:
       - path: Pocketbox
         excludes:
@@ -148,7 +154,6 @@ targets:
           NSAllowsLocalNetworking: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.pocketbox.app
         PRODUCT_NAME: Pocketbox
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
@@ -184,6 +189,7 @@ targets:
       - path: Pocketbox/Recipes/RecipeManifest.swift
       - path: Pocketbox/Support/Formatting.swift
       - path: Pocketbox/Terminal/ShellState.swift
+      - path: Pocketbox/Network/BridgeFiles.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

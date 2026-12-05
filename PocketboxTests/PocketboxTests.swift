@@ -127,3 +127,74 @@ final class FormattingTests: XCTestCase {
         XCTAssertFalse(Formatting.isValidEnvName("BAD-NAME"))
     }
 }
+
+/// /run/pocketbox is writable from Linux, which can plant links there.
+final class BridgeFilesTests: XCTestCase {
+    private var root: URL!
+    private var outside: URL!
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appending(path: "bridge-\(UUID().uuidString)")
+        outside = FileManager.default.temporaryDirectory.appending(path: "outside-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: outside.appending(path: "precious.txt"))
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: outside)
+    }
+
+    private var precious: String? { try? String(contentsOf: outside.appending(path: "precious.txt"), encoding: .utf8) }
+
+    func testLinkedDirectoryIsReplacedAndTargetUntouched() throws {
+        let requests = root.appending(path: "requests")
+        try FileManager.default.createSymbolicLink(at: requests, withDestinationURL: outside)
+        BridgeFiles.clearDirectory(requests)
+        XCTAssertEqual(precious, "keep")
+        let values = try requests.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        XCTAssertEqual(values.isSymbolicLink, false)
+        XCTAssertEqual(values.isDirectory, true)
+    }
+
+    func testClearRemovesLinksNotTargets() throws {
+        let dir = root.appending(path: "responses")
+        XCTAssertTrue(BridgeFiles.ensureRealDirectory(dir))
+        try FileManager.default.createSymbolicLink(at: dir.appending(path: "x.out"), withDestinationURL: outside.appending(path: "precious.txt"))
+        try Data("old".utf8).write(to: dir.appending(path: "y.out"))
+        BridgeFiles.clearDirectory(dir)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [])
+        XCTAssertEqual(precious, "keep")
+    }
+
+    func testReadRefusesLinksAndLargeFiles() throws {
+        let link = root.appending(path: "a.req")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside.appending(path: "precious.txt"))
+        XCTAssertNil(BridgeFiles.readRegularFile(link))
+        let big = root.appending(path: "b.req")
+        try Data(count: BridgeFiles.maxRequestBytes + 1).write(to: big)
+        XCTAssertNil(BridgeFiles.readRegularFile(big))
+        let good = root.appending(path: "c.req")
+        try Data("open\nhttps://example.com".utf8).write(to: good)
+        XCTAssertEqual(BridgeFiles.readRegularFile(good).map { String(decoding: $0, as: UTF8.self) }, "open\nhttps://example.com")
+    }
+
+    func testWriteReplacesLinkInsteadOfFollowingIt() throws {
+        let dir = root.appending(path: "responses")
+        XCTAssertTrue(BridgeFiles.ensureRealDirectory(dir))
+        let target = dir.appending(path: "r.out")
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: outside.appending(path: "precious.txt"))
+        XCTAssertTrue(BridgeFiles.writeAtomically(Data("reply".utf8), to: dir, name: "r.out"))
+        XCTAssertEqual(precious, "keep")
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "reply")
+        XCTAssertEqual(try target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink, false)
+    }
+
+    func testRequestIDs() {
+        XCTAssertTrue(BridgeFiles.isValidID("1733412345-123"))
+        XCTAssertFalse(BridgeFiles.isValidID(""))
+        XCTAssertFalse(BridgeFiles.isValidID("a b"))
+        XCTAssertFalse(BridgeFiles.isValidID(String(repeating: "a", count: 101)))
+    }
+}

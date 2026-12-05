@@ -1,0 +1,398 @@
+diff --git a/app/PasteboardDevice.m b/app/PasteboardDevice.m
+index d6bfb6c1..b8ab2376 100644
+--- a/app/PasteboardDevice.m
++++ b/app/PasteboardDevice.m
+@@ -78,7 +78,13 @@ static int realloc_to_fit(clip_fd* fd, size_t fit_len) {
+ 
+ // buffer => UIPasteboard
+ static int clipboard_write_sync(clip_fd *fd) {
++    if (!fd_priv(fd).dirty) {
++        return 0;
++    }
++    fd_priv(fd).dirty = false;
+     if (fd_priv(fd).buffer == NULL) {
++        UIPasteboard.generalPasteboard.string = @""; // opened with O_TRUNC, nothing written
++        fd_priv(fd).generation = 0;
+         return 0;
+     }
+ 
+@@ -174,6 +180,7 @@ static ssize_t clipboard_write(clip_fd *fd, const void *buf, size_t bufsize) {
+     memcpy(fd_priv(fd).buffer + fd->offset, buf, bufsize);
+     fd->offset += bufsize;
+     fd_priv(fd).buffer_len = new_len;
++    fd_priv(fd).dirty = true;
+ 
+     return bufsize;
+ }
+@@ -227,6 +234,10 @@ static int clipboard_open(int major, int minor, clip_fd *fd) {
+     // Zero fd_priv data
+     memset(&fd_priv(fd), 0, sizeof(fd_priv(fd)));
+ 
++    // O_TRUNC empties the clipboard even if nothing is written
++    if (fd->flags & O_TRUNC_)
++        fd_priv(fd).dirty = true;
++
+     // If O_TRUNC is not set, initialize buffer with current pasteboard contents
+     if (!(fd->flags & O_TRUNC_)) {
+         ssize_t len = clipboard_read_sync(fd);
+diff --git a/fs/fd.h b/fs/fd.h
+index d0e45c88..935dc3f4 100644
+--- a/fs/fd.h
++++ b/fs/fd.h
+@@ -89,6 +89,10 @@ struct fd {
+             size_t buffer_cap;
+             // length of actual data stored in the buffer
+             size_t buffer_len;
++            // written to (or opened with O_TRUNC) since the last sync; only
++            // then is the buffer published, so a reader never puts back text
++            // the user has replaced in the meantime
++            bool dirty;
+         } clipboard;
+ 
+         // can fit anything in here
+diff --git a/fs/proc/pid.c b/fs/proc/pid.c
+index f589c9c3..b821d474 100644
+--- a/fs/proc/pid.c
++++ b/fs/proc/pid.c
+@@ -80,7 +80,7 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
+     proc_printf(buf, "%ld ", 0l); // nice (also not adjustable)
+     proc_printf(buf, "%ld ", list_size(&task->group->threads));
+     proc_printf(buf, "%ld ", 0l); // itimer value (deprecated, always 0)
+-    proc_printf(buf, "%lld ", 0ll); // jiffies on process start
++    proc_printf(buf, "%llu ", (unsigned long long) task->start_ticks); // jiffies on process start
+ 
+     proc_printf(buf, "%lu ", 0l); // vsize
+     proc_printf(buf, "%ld ", 0l); // rss
+diff --git a/fs/proc/root.c b/fs/proc/root.c
+index bba373d7..34002e67 100644
+--- a/fs/proc/root.c
++++ b/fs/proc/root.c
+@@ -5,6 +5,9 @@
+ #include "kernel/calls.h"
+ #include "fs/proc.h"
+ #include "platform/platform.h"
++#include "kernel/random.h"
++#include <pthread.h>
++#include <stdio.h>
+ 
+ static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+     struct uname uts;
+@@ -15,13 +18,26 @@ static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data
+ 
+ static int proc_show_stat(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+     struct cpu_usage usage = get_cpu_usage();
+-    proc_printf(buf, "cpu  %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64"\n", usage.user_ticks, usage.nice_ticks, usage.system_ticks, usage.idle_ticks);
++    // Linux prints 10 counters per line (user nice system idle iowait irq
++    // softirq steal guest guest_nice); procps refuses /proc/stat with fewer
++    // than 8, which breaks `ps -o lstart`, top and free. The host only gives
++    // totals, so each guest CPU line gets an equal share.
++    proc_printf(buf, "cpu  %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0 0 0 0 0 0\n",
++            usage.user_ticks, usage.nice_ticks, usage.system_ticks, usage.idle_ticks);
++    unsigned cpus = PLATFORM_GUEST_CPU_COUNT;
++    for (unsigned i = 0; i < cpus; i++) {
++        proc_printf(buf, "cpu%u %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0 0 0 0 0 0\n", i,
++                usage.user_ticks / cpus, usage.nice_ticks / cpus,
++                usage.system_ticks / cpus, usage.idle_ticks / cpus);
++    }
++    proc_printf(buf, "intr 0\nctxt 0\n");
+ 
+     // calculate btime (boot time in seconds since epoch) by subtracting uptime from current time
+     struct uptime_info uptime = get_uptime();
+     struct timespec uptime_ts = {.tv_sec = uptime.uptime_ticks, .tv_nsec = 0};
+     struct timespec boot_time = timespec_subtract(timespec_now(CLOCK_REALTIME), uptime_ts);
+     proc_printf(buf, "btime %ld\n", boot_time.tv_sec);
++    proc_printf(buf, "processes 0\nprocs_running 1\nprocs_blocked 0\n");
+ 
+     return 0;
+ }
+@@ -140,6 +156,56 @@ static int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *
+ // Forward declaration for /proc/net
+ extern struct proc_children proc_net_children;
+ 
++// /proc/sys/kernel/random/{boot_id,uuid}. Programs use boot_id to tell a PID
++// recorded before a restart from one reused afterwards (Codex's app-server
++// does). Each start of the runtime is a new boot, so boot_id is made once per
++// process run; uuid is new on every read, as on Linux.
++static void proc_format_uuid(char out[37]) {
++    unsigned char b[16] = {0};
++    get_random((char *) b, sizeof(b));
++    b[6] = (b[6] & 0x0f) | 0x40; // version 4
++    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
++    snprintf(out, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
++            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
++}
++
++static char proc_boot_id[37];
++static pthread_once_t proc_boot_id_once = PTHREAD_ONCE_INIT;
++static void proc_make_boot_id(void) { proc_format_uuid(proc_boot_id); }
++
++static int proc_show_boot_id(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
++    pthread_once(&proc_boot_id_once, proc_make_boot_id);
++    proc_printf(buf, "%s\n", proc_boot_id);
++    return 0;
++}
++
++static int proc_show_random_uuid(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
++    char uuid[37];
++    proc_format_uuid(uuid);
++    proc_printf(buf, "%s\n", uuid);
++    return 0;
++}
++
++static int proc_show_pid_max(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
++    proc_printf(buf, "%d\n", MAX_PID);
++    return 0;
++}
++
++static struct proc_children proc_sys_kernel_random_children = PROC_CHILDREN({
++    {"boot_id", .show = proc_show_boot_id},
++    {"uuid", .show = proc_show_random_uuid},
++});
++
++static struct proc_children proc_sys_kernel_children = PROC_CHILDREN({
++    {"pid_max", .show = proc_show_pid_max},
++    {"random", S_IFDIR, .children = &proc_sys_kernel_random_children},
++});
++
++static struct proc_children proc_sys_children = PROC_CHILDREN({
++    {"kernel", S_IFDIR, .children = &proc_sys_kernel_children},
++});
++
+ // in alphabetical order
+ struct proc_dir_entry proc_root_entries[] = {
+     {"cpuinfo", .show = proc_show_cpuinfo},
+@@ -149,6 +215,7 @@ struct proc_dir_entry proc_root_entries[] = {
+     {"net", S_IFDIR, .children = &proc_net_children},
+     {"self", S_IFLNK, .readlink = proc_readlink_self},
+     {"stat", .show = proc_show_stat},
++    {"sys", S_IFDIR, .children = &proc_sys_children},
+     {"uptime", .show = proc_show_uptime},
+     {"version", .show = proc_show_version},
+ };
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 0a444c40..b52840b4 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -164,6 +164,9 @@ noreturn void do_exit(int status) {
+         child->parent = new_parent;
+         list_remove(&child->siblings);
+         list_add(&new_parent->children, &child->siblings);
++        // prctl(PR_SET_PDEATHSIG): tell the child its parent is gone.
++        if (child->pdeath_signal > 0 && !child->zombie && !child->exiting)
++            send_signal(child, child->pdeath_signal, SIGINFO_NIL);
+     }
+ 
+     if (exit_tgroup(current)) {
+diff --git a/kernel/misc.c b/kernel/misc.c
+index dddda754..cdcb81f8 100644
+--- a/kernel/misc.c
++++ b/kernel/misc.c
+@@ -3,14 +3,55 @@
+ #include "kernel/calls.h"
+ #include "kernel/task.h"
+ 
++#define PRCTL_SET_PDEATHSIG_ 1
++#define PRCTL_GET_PDEATHSIG_ 2
++#define PRCTL_GET_DUMPABLE_ 3
++#define PRCTL_SET_DUMPABLE_ 4
++#define PRCTL_GET_KEEPCAPS_ 7
+ #define PRCTL_SET_KEEPCAPS_ 8
+ #define PRCTL_SET_NAME_ 15
++#define PRCTL_GET_NAME_ 16
++#define PRCTL_SET_NO_NEW_PRIVS_ 38
++#define PRCTL_GET_NO_NEW_PRIVS_ 39
+ 
+ int_t sys_prctl(dword_t option, addr_t arg2, addr_t UNUSED(arg3), addr_t UNUSED(arg4), addr_t UNUSED(arg5)) {
+     switch (option) {
++        case PRCTL_SET_PDEATHSIG_:
++            // Programs such as Codex set this on every child they start;
++            // rejecting it made each of their commands fail with EINVAL.
++            if (arg2 > NUM_SIGS)
++                return _EINVAL;
++            current->pdeath_signal = (int) arg2;
++            return 0;
++        case PRCTL_GET_PDEATHSIG_: {
++            int_t sig = current->pdeath_signal;
++            if (user_put(arg2, sig))
++                return _EFAULT;
++            return 0;
++        }
++        case PRCTL_GET_DUMPABLE_:
++            return 1;
++        case PRCTL_SET_DUMPABLE_:
++            return arg2 <= 1 ? 0 : _EINVAL;
++        case PRCTL_GET_KEEPCAPS_:
++            return 0;
+         case PRCTL_SET_KEEPCAPS_:
+             // stub
+             return 0;
++        case PRCTL_GET_NAME_: {
++            char name[16] = {0};
++            strncpy(name, current->comm, sizeof(name) - 1);
++            if (user_write(arg2, name, sizeof(name)))
++                return _EFAULT;
++            return 0;
++        }
++        case PRCTL_SET_NO_NEW_PRIVS_:
++            if (arg2 != 1)
++                return _EINVAL;
++            current->no_new_privs = true;
++            return 0;
++        case PRCTL_GET_NO_NEW_PRIVS_:
++            return current->no_new_privs ? 1 : 0;
+         case PRCTL_SET_NAME_: {
+             char name[16];
+             if (user_read_string(arg2, name, sizeof(name) - 1))
+diff --git a/kernel/task.c b/kernel/task.c
+index 29e43388..0f0cd27f 100644
+--- a/kernel/task.c
++++ b/kernel/task.c
+@@ -73,6 +73,8 @@ struct task *task_create_(struct task *parent) {
+     if (parent != NULL)
+         *task = *parent;
+     task->pid = pid->id;
++    task->start_ticks = get_uptime_jiffies();
++    task->pdeath_signal = 0; // not inherited across fork, as on Linux
+     pid->task = task;
+     // Offload state belongs to one execution, never a copied/forked child.
+     task->native_pid = 0;
+diff --git a/kernel/task.h b/kernel/task.h
+index e5bacfce..fb44210a 100644
+--- a/kernel/task.h
++++ b/kernel/task.h
+@@ -101,6 +101,16 @@ struct task {
+                                  // flag can't corrupt PC on a later interrupt.
+     bool syscall_restartable; // this syscall returned EINTR and may restart
+ 
++    // When the task was created, in clock ticks since host boot (/proc/PID/stat
++    // field 22). Programs such as ps use it to tell a process from a later one
++    // that reused its PID.
++    uint64_t start_ticks;
++    // prctl(PR_SET_PDEATHSIG): signal sent to this task when its parent exits.
++    int pdeath_signal;
++    // prctl(PR_SET_NO_NEW_PRIVS). Nothing here can gain privileges; kept so
++    // PR_GET_NO_NEW_PRIVS answers what was set.
++    bool no_new_privs;
++
+     // locked by pids_lock
+     dword_t exit_code;
+     bool zombie;
+diff --git a/platform/darwin.c b/platform/darwin.c
+index 37fbd0e5..80f96685 100644
+--- a/platform/darwin.c
++++ b/platform/darwin.c
+@@ -72,6 +72,17 @@ struct mem_usage get_mem_usage() {
+     return last_good;
+ }
+ 
++uint64_t get_uptime_jiffies() {
++    struct timeval boot = {0};
++    size_t size = sizeof(boot);
++    if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) != 0)
++        return 0;
++    struct timeval now;
++    gettimeofday(&now, NULL);
++    int64_t usec = ((int64_t) now.tv_sec - boot.tv_sec) * 1000000 + (now.tv_usec - boot.tv_usec);
++    return usec > 0 ? (uint64_t) usec / 10000 : 0;
++}
++
+ struct uptime_info get_uptime() {
+     uint64_t kern_boottime[2];
+     size_t size = sizeof(kern_boottime);
+diff --git a/platform/linux.c b/platform/linux.c
+index ba0d9c91..cd5febc5 100644
+--- a/platform/linux.c
++++ b/platform/linux.c
+@@ -1,3 +1,4 @@
++#include <time.h>
+ #define _GNU_SOURCE
+ #include <sys/sysinfo.h>
+ #include <sys/syscall.h>
+@@ -56,6 +57,13 @@ struct mem_usage get_mem_usage() {
+     };
+ }
+ 
++uint64_t get_uptime_jiffies() {
++    struct timespec ts;
++    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
++        return 0;
++    return (uint64_t) ts.tv_sec * 100 + (uint64_t) ts.tv_nsec / 10000000;
++}
++
+ struct uptime_info get_uptime() {
+     struct sysinfo info;
+     sysinfo(&info);
+diff --git a/platform/platform.h b/platform/platform.h
+index 3a1fea76..d0c31ae7 100644
+--- a/platform/platform.h
++++ b/platform/platform.h
+@@ -27,6 +27,9 @@ struct uptime_info {
+     uint64_t load_1m, load_5m, load_15m;
+ };
+ struct uptime_info get_uptime(void);
++// Time since the host booted, in Linux clock ticks (USER_HZ = 100). Used for
++// process start times in /proc/PID/stat, which pair with btime in /proc/stat.
++uint64_t get_uptime_jiffies(void);
+ 
+ struct platform_sysinfo {
+     uint64_t totalram;
+diff --git a/tools/fakefs.c b/tools/fakefs.c
+index 3e91ec07..21f99267 100644
+--- a/tools/fakefs.c
++++ b/tools/fakefs.c
+@@ -43,8 +43,14 @@ static bool progress_update(struct progress *p, double progress, const char *mes
+ // This isn't linked with ish which is why there's so much copy/pasted code
+ 
+ // I hate this code
+-static bool path_normalize(const char *path, char *out) {
++// Returns false for "..", and for names that do not fit in out_size bytes
++// (archive entries are untrusted; a long name used to overflow the caller's
++// stack buffer).
++static bool path_normalize(const char *path, char *out, size_t out_size) {
+ #define ends_path(c) (c == '\0' || c == '/')
++    if (out_size == 0)
++        return false;
++    char *end = out + out_size - 1; // room for the terminator
+     // normalized format:
+     // ( '/' path-component ) *
+     while (path[0] != '\0') {
+@@ -58,9 +64,14 @@ static bool path_normalize(const char *path, char *out) {
+         if (path[0] == '.' && ends_path(path[1])) {
+             path++;
+         } else {
++            if (out >= end)
++                return false;
+             *out++ = '/';
+-            while (path[0] != '/' && path[0] != '\0')
++            while (path[0] != '/' && path[0] != '\0') {
++                if (out >= end)
++                    return false;
+                 *out++ = *path++;
++            }
+         }
+     }
+     *out = '\0';
+@@ -123,9 +134,10 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
+     struct archive_entry *entry;
+     while ((err = archive_read_next_header(archive, &entry)) == ARCHIVE_OK) {
+         char entry_path[MAX_PATH];
+-        if (!path_normalize(archive_entry_pathname(entry), entry_path)) {
+-            // Avoid pwnage
+-            fprintf(stderr, "warning: skipped possible path traversal %s\n", archive_entry_pathname(entry));
++        const char *raw_path = archive_entry_pathname(entry);
++        if (raw_path == NULL || !path_normalize(raw_path, entry_path, sizeof(entry_path))) {
++            // Avoid pwnage: "..", or a name longer than any real path
++            fprintf(stderr, "warning: skipped unsafe or too long path %.200s\n", raw_path ? raw_path : "(null)");
+             continue;
+         }
+         if (!progress_update(&p, (double) archive_filter_bytes(archive, -1) / archive_bytes, entry_path))
+@@ -136,7 +148,7 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
+         const char *hardlink = archive_entry_hardlink(entry);
+         if (hardlink) {
+             char hardlink_path[MAX_PATH];
+-            if (!path_normalize(hardlink, hardlink_path)) {
++            if (!path_normalize(hardlink, hardlink_path, sizeof(hardlink_path))) {
+                 fprintf(stderr, "warning: almost pwned by hardlink %s\n", hardlink);
+                 continue;
+             }

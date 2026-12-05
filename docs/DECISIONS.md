@@ -100,3 +100,11 @@ Audit against the October 2026 guidelines: docs/review/APP_STORE_AUDIT.md.
 - Linux programs that read the local network (`scan`, `discover` bridge requests) need an Allow each time (4.7.3). Personal builds can turn the question off.
 - Recipes may carry `# data:` lines. The app shows them as "Your data" and asks before the first run (5.1.2(i), third-party AI).
 - `PrivacyInfo.xcprivacy` declares the required-reason APIs used by the app and the runtime (stat family, statvfs, `kern.boottime`, UserDefaults). `ITSAppUsesNonExemptEncryption` is true because the bundled Alpine system includes OpenSSL.
+
+## D17. Runtime fixes for Codex (and other modern CLIs)
+
+Codex 0.1xx (December 2026) failed in three ways; all three were gaps in the runtime, not in Codex. Our changes to ios-linuxkit live in `scripts/patches/ios-linuxkit/*.patch`, which `build-runtime.sh` applies to the submodule's working tree when it is not applied yet.
+- Its background app-server records its process by `/proc/sys/kernel/random/boot_id` plus the start time in `/proc/PID/stat`. The runtime had no `/proc/sys`, and reported every start time as 0, so Codex fell back to `ps -p`, which BusyBox lacks. Now `boot_id` is a UUID per runtime start (each app launch is a new boot), `uuid` and `pid_max` exist, and start times are real (clock ticks since host boot, consistent with `btime`).
+- `/proc/stat` now has the 10-column Linux format, per-CPU lines and the usual counters; procps (`ps -o lstart`, `top`, `free`) rejected the old 4-column line.
+- `prctl` accepted only two options. Codex sets `PR_SET_PDEATHSIG` before every command, so every command failed with EINVAL. Added PDEATHSIG (delivered when the parent exits), GET_PDEATHSIG, GET_NAME, NO_NEW_PRIVS, DUMPABLE and GET_KEEPCAPS.
+- Codex's own command sandbox uses bubblewrap and Linux user namespaces, which cannot exist under iOS. `/etc/codex/config.toml` (Codex's lowest-priority, system layer) sets `sandbox_mode = "danger-full-access"`; the user's `~/.codex/config.toml` still overrides it. All of Linux is already confined to the app's sandbox (D6).

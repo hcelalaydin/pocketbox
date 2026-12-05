@@ -35,23 +35,23 @@ final class GuestBridge {
     }
 
     nonisolated static var hostDirectory: URL { AppPaths.ensure(AppPaths.support.appending(path: "run", directoryHint: .isDirectory)) }
-    private var requests: URL { AppPaths.ensure(Self.hostDirectory.appending(path: "requests", directoryHint: .isDirectory)) }
-    private var responses: URL { AppPaths.ensure(Self.hostDirectory.appending(path: "responses", directoryHint: .isDirectory)) }
+    // Linux can replace these with links; BridgeFiles never follows them.
+    private var requests: URL { Self.hostDirectory.appending(path: "requests", directoryHint: .isDirectory) }
+    private var responses: URL { Self.hostDirectory.appending(path: "responses", directoryHint: .isDirectory) }
+    /// At most this many requests are handled at once; more get "busy".
+    private static let maxInFlight = 16
 
     /// Prepares the folder before Linux boots (stale requests from a previous run are dropped).
     func prepare() {
-        let fm = FileManager.default
-        for dir in [requests, responses] {
-            for file in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
-                try? fm.removeItem(at: file)
-            }
-        }
+        BridgeFiles.clearDirectory(requests)
+        BridgeFiles.clearDirectory(responses)
         refreshNetwork()
     }
 
     func start() {
         guard source == nil else { return }
-        let fd = open(requests.path, O_EVTONLY)
+        BridgeFiles.ensureRealDirectory(requests)
+        let fd = open(requests.path, O_EVTONLY | O_NOFOLLOW)
         if fd >= 0 {
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .rename], queue: .main)
             source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.poll() } }
@@ -99,11 +99,25 @@ final class GuestBridge {
     // MARK: Requests
 
     private func poll() {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: requests, includingPropertiesForKeys: nil) else { return }
-        for file in files where file.pathExtension == "req" {
-            let id = file.deletingPathExtension().lastPathComponent
-            guard !inFlight.contains(id), let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
-            try? FileManager.default.removeItem(at: file)
+        guard BridgeFiles.ensureRealDirectory(requests),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: requests.path) else { return }
+        for name in names where name.hasSuffix(".req") {
+            let file = requests.appending(path: name)
+            let id = String(name.dropLast(4))
+            guard !inFlight.contains(id) else { continue }
+            // Read without following links, then remove the entry (a link is
+            // removed itself, never its target).
+            let data = BridgeFiles.readRegularFile(file)
+            unlink(file.path)
+            guard BridgeFiles.isValidID(id) else { continue }
+            guard let data, let text = String(data: data, encoding: .utf8) else {
+                respond(id: id, text: "error: request must be a text file under \(BridgeFiles.maxRequestBytes / 1024) KB\n")
+                continue
+            }
+            guard inFlight.count < Self.maxInFlight else {
+                respond(id: id, text: "error: busy, too many requests at once; try again\n")
+                continue
+            }
             inFlight.insert(id)
             let args = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             Task { [weak self] in
@@ -181,8 +195,6 @@ final class GuestBridge {
 
     private func respond(id: String, text: String) {
         inFlight.remove(id)
-        let tmp = responses.appending(path: "\(id).tmp")
-        try? text.write(to: tmp, atomically: false, encoding: .utf8)
-        try? FileManager.default.moveItem(at: tmp, to: responses.appending(path: "\(id).out"))
+        BridgeFiles.writeAtomically(Data(text.utf8), to: responses, name: "\(id).out")
     }
 }

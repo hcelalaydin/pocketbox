@@ -1,0 +1,5 @@
+// Signing defaults. Put your own team and bundle id in Signing.local.xcconfig
+// (not committed; see Signing.local.xcconfig.example and docs/SETUP.md).
+PRODUCT_BUNDLE_IDENTIFIER = dev.pocketbox.app
+DEVELOPMENT_TEAM =
+#include? "Signing.local.xcconfig"

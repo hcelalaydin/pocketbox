@@ -9,7 +9,7 @@
 # data: and the files and command output it reads to OpenAI, under your own account and
 # data: OpenAI's terms. Pocketbox does not see or store any of it.
 # order: 20
-# runs: apk add bash git ripgrep nodejs npm
+# runs: apk add bash git ripgrep nodejs npm procps
 # runs: npm install -g @openai/codex
 # ---
 set -e
@@ -20,7 +20,7 @@ pb_step "Checking the internet connection"
 pb_need_net
 
 pb_step "Installing Node.js, git and ripgrep"
-pb_apk bash git ripgrep nodejs npm ca-certificates
+pb_apk bash git ripgrep nodejs npm ca-certificates procps
 
 pb_step "Installing Codex"
 npm install -g @openai/codex || pb_fail "Could not install Codex"

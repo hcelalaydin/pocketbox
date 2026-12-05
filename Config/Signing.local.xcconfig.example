@@ -1,0 +1,5 @@
+// Copy to Signing.local.xcconfig and fill in. That file is ignored by git.
+// Team ID: Xcode > Settings > Accounts > your team (10 characters).
+DEVELOPMENT_TEAM = ABCDE12345
+// Must be unique on Apple's side, for example com.yourname.pocketbox.
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.pocketbox
