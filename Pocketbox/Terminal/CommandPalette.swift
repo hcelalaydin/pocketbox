@@ -3,6 +3,7 @@ import SwiftUI
 /// ⌘K: search every action, recipe, snippet and tab from one field.
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
 
@@ -17,38 +18,43 @@ struct CommandPalette: View {
 
     private var items: [Item] {
         var items: [Item] = []
-        let session = model.sessions.selected
-        items.append(Item(id: "new", title: "New Tab", subtitle: "⌘T", symbol: "plus", section: "Actions") { model.newTab() })
+        let session = model.sessions.session(scene.focusedSessionID)
+        items.append(Item(id: "new", title: "New Tab", subtitle: "⌘T", symbol: "plus", section: "Actions") { model.newTab(in: scene) })
+        if scene.isWide {
+            items.append(Item(id: "split", title: "Split Pane", subtitle: "⌘D", symbol: "rectangle.split.2x1", section: "Actions") { model.newTab(in: scene, split: true) })
+        }
+        items.append(Item(id: "scan", title: "Scan my network", subtitle: "pocketbox-lan-scan", symbol: "dot.radiowaves.left.and.right", section: "Actions") {
+            model.runInNewTab("pocketbox-lan-scan", title: "Network scan", directory: nil, in: scene)
+        })
         if let session {
             items.append(Item(id: "ctrlc", title: "Interrupt current command", subtitle: "Ctrl-C", symbol: "stop.circle", section: "Actions") { session.interrupt() })
             items.append(Item(id: "clear", title: "Clear screen", subtitle: "clear", symbol: "eraser", section: "Actions") { session.run("clear") })
             items.append(Item(id: "restart", title: "Restart shell in this tab", subtitle: nil, symbol: "arrow.clockwise", section: "Actions") { session.restart() })
-            items.append(Item(id: "close", title: "Close tab", subtitle: "⌘W", symbol: "xmark", section: "Actions") { model.sessions.close(session) })
+            items.append(Item(id: "close", title: "Close tab", subtitle: "⌘W", symbol: "xmark", section: "Actions") { model.close(session) })
         }
         items.append(Item(id: "bigger", title: "Bigger text", subtitle: "⌘+", symbol: "textformat.size.larger", section: "Actions") { model.sessionRequestsFontSizeChange(1) })
         items.append(Item(id: "smaller", title: "Smaller text", subtitle: "⌘-", symbol: "textformat.size.smaller", section: "Actions") { model.sessionRequestsFontSizeChange(-1) })
         for port in model.ports.ports {
-            items.append(Item(id: "port\(port.port)", title: "Open localhost:\(port.port) in Safari", subtitle: port.hint, symbol: "safari", section: "Servers") { model.open(port.localURL) })
+            items.append(Item(id: "port\(port.port)", title: "Open localhost:\(port.port)", subtitle: port.hint, symbol: "safari", section: "Servers") { model.open(port.localURL, in: scene) })
         }
         for (index, tab) in model.sessions.sessions.enumerated() {
             items.append(Item(id: "tab\(tab.id)", title: tab.title, subtitle: "⌘\(index + 1)", symbol: "rectangle.on.rectangle", section: "Tabs") {
-                model.sessions.selectedID = tab.id
-                model.tab = .terminal
+                scene.show(tab.id)
             })
         }
         if let session {
             for snippet in model.snippets.snippets {
                 items.append(Item(id: "snip\(snippet.id)", title: snippet.title, subtitle: snippet.command, symbol: "bolt", section: "Snippets") {
                     session.send(text: snippet.command + (snippet.runImmediately ? "\r" : ""))
-                    model.tab = .terminal
+                    scene.tab = .terminal
                 })
             }
         }
         for recipe in model.recipes.recipes {
-            items.append(Item(id: "recipe\(recipe.id)", title: "Run recipe: \(recipe.name)", subtitle: recipe.summary, symbol: recipe.icon, section: "Recipes") { model.run(recipe: recipe) })
+            items.append(Item(id: "recipe\(recipe.id)", title: "Run recipe: \(recipe.name)", subtitle: recipe.summary, symbol: recipe.icon, section: "Recipes") { model.run(recipe: recipe, in: scene) })
         }
         for tab in AppModel.Tab.allCases {
-            items.append(Item(id: "go\(tab.rawValue)", title: "Go to \(tab.rawValue.capitalized)", subtitle: nil, symbol: "arrow.right.circle", section: "Navigate") { model.tab = tab })
+            items.append(Item(id: "go\(tab.rawValue)", title: "Go to \(tab.rawValue.capitalized)", subtitle: nil, symbol: "arrow.right.circle", section: "Navigate") { scene.tab = tab })
         }
         return items
     }

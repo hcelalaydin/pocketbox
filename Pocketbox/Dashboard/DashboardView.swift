@@ -5,6 +5,7 @@ import CoreImage.CIFilterBuiltins
 /// The management view: what is running, what it costs, and how to reach it.
 struct DashboardView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     @State private var memory = MemorySample.now()
     @State private var storage: StorageSample?
     @State private var qrPort: PortMonitor.Port?
@@ -25,6 +26,7 @@ struct DashboardView: View {
                 LazyVGrid(columns: columns, spacing: 14) {
                     statusCard
                     portsCard
+                    NetworkCard()
                     resourcesCard
                     backgroundCard
                     manageCard
@@ -105,7 +107,7 @@ struct DashboardView: View {
                         Image(systemName: "ellipsis.circle").font(.title3)
                     }
                     .accessibilityLabel("More for port \(port.port)")
-                    Button("Open") { model.open(port.localURL) }
+                    Button("Open") { model.open(port.localURL, in: scene) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                 }
@@ -153,7 +155,7 @@ struct DashboardView: View {
                 }
             }
             if keepAlive.permissionDenied && keepAlive.journalEnabled {
-                Button("Allow location in Settings") { model.open(URL(string: UIApplication.openSettingsURLString)!) }
+                Button("Allow location in Settings") { model.open(URL(string: UIApplication.openSettingsURLString)!, forceSafari: true) }
                     .font(.footnote)
             }
             if keepAlive.isUpdatingLocation {
@@ -177,7 +179,7 @@ struct DashboardView: View {
             NavigationLink { ProcessListView() } label: { Label("Processes", systemImage: "list.bullet.rectangle") }
             NavigationLink { SnapshotsView() } label: { Label("Snapshots and Backups", systemImage: "externaldrive.badge.timemachine") }
             NavigationLink { ConsoleLogView() } label: { Label("System Console", systemImage: "text.alignleft") }
-            Button { if let doctor = model.recipes.recipe("doctor") { model.run(recipe: doctor) } } label: {
+            Button { if let doctor = model.recipes.recipe("doctor") { model.run(recipe: doctor, in: scene) } } label: {
                 Label("Run Doctor", systemImage: "stethoscope")
             }
         }

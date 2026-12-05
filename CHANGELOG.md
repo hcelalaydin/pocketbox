@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.2.0 (unreleased)
+
+- Network: `ip addr` works (route netlink on), `ip route` synthesised, gateway/DNS in `/run/pocketbox/network`, `pocketbox-net`, native `pocketbox-lan-scan` (about 7 s for a /24), `pocketbox-discover` (Bonjour), nmap in connect mode, Network tools and SSH server recipes, Dashboard network card and device list.
+- Claude Code gets `/etc/claude-code/CLAUDE.md` describing the environment and its network tools.
+- App/Linux bridge in `/run/pocketbox` that works without a terminal (open, notify, scan, discover).
+- iPad: multiple windows, split panes, live dev-server preview pane, menu bar commands, optional key bar hiding with a hardware keyboard.
+- In-app browser (Safari sheet) for links and sign-ins; links from programs open directly.
+
+## 0.1.0
 
 First working build (Simulator verified, device not yet).
 

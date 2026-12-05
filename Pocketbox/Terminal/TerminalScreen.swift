@@ -1,11 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Terminal tab: tab strip, the terminal, and status cards on top of it.
+/// Terminal tab: tab strip, one or two terminal panes (iPad), an optional live
+/// preview of a dev server (iPad), and status cards over each terminal.
 struct TerminalScreen: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     @State private var shareText: String?
-    @State private var renaming: TerminalSession?
+
+    private var focused: TerminalSession? { model.sessions.session(scene.focusedSessionID) }
 
     var body: some View {
         NavigationStack {
@@ -15,7 +18,7 @@ struct TerminalScreen: View {
                 content
             }
             .background(model.appearance.theme.backgroundColor)
-            .navigationTitle(model.sessions.selected?.title ?? "Terminal")
+            .navigationTitle(focused?.title ?? "Terminal")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
             .sheet(item: Binding(get: { shareText.map(ShareItem.init) }, set: { shareText = $0?.text })) { item in
@@ -28,12 +31,20 @@ struct TerminalScreen: View {
     private var content: some View {
         switch model.environment.phase {
         case .running:
-            if let session = model.sessions.selected {
-                ZStack(alignment: .top) {
-                    TerminalHostView(session: session, model: model)
-                        .id(session.id)
-                        .ignoresSafeArea(.container, edges: .bottom)
-                    StatusCards(session: session)
+            if let primary = model.sessions.session(scene.selectedID) {
+                GeometryReader { geometry in
+                    HStack(spacing: 0) {
+                        TerminalPane(session: primary, pane: .primary)
+                        if scene.isWide, let split = model.sessions.session(scene.splitID) {
+                            Divider()
+                            TerminalPane(session: split, pane: .secondary)
+                        }
+                        if scene.isWide, let preview = scene.previewURL {
+                            Divider()
+                            PreviewPane(url: preview)
+                                .frame(width: max(320, geometry.size.width * 0.42))
+                        }
+                    }
                 }
             } else {
                 EmptyTerminalView()
@@ -57,16 +68,42 @@ struct TerminalScreen: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            Button { model.showPalette = true } label: {
+            Button { scene.showPalette = true } label: {
                 Label("Command Palette", systemImage: "command")
             }
-            .keyboardShortcut("k", modifiers: .command)
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if let session = model.sessions.selected {
+            if scene.isWide {
+                if !model.ports.ports.isEmpty {
+                    Menu {
+                        ForEach(model.ports.ports) { port in
+                            Button("localhost:\(port.port)" + (port.hint.map { " (\($0))" } ?? "")) {
+                                scene.previewURL = port.localURL
+                            }
+                        }
+                        if scene.previewURL != nil {
+                            Button("Hide Preview", role: .destructive) { scene.previewURL = nil }
+                        }
+                    } label: {
+                        Label("Preview", systemImage: scene.previewURL == nil ? "rectangle.righthalf.inset.filled" : "rectangle.righthalf.inset.filled.arrow.right")
+                    }
+                }
+                Button {
+                    if scene.splitID == nil {
+                        model.newTab(in: scene, split: true)
+                    } else {
+                        scene.splitID = nil
+                        scene.focusedPane = .primary
+                        model.updateVisibility()
+                    }
+                } label: {
+                    Label(scene.splitID == nil ? "Split" : "Unsplit", systemImage: scene.splitID == nil ? "rectangle.split.2x1" : "rectangle")
+                }
+            }
+            if let session = focused {
                 Menu {
                     Section {
-                        Button { model.newTab(directory: session.directory) } label: {
+                        Button { model.newTab(directory: session.directory, in: scene) } label: {
                             Label("New Tab Here", systemImage: "plus.rectangle.on.folder")
                         }
                         if session.activity.isBusy || session.progress != nil, model.keepAlive.supportsContinuedProcessing {
@@ -87,13 +124,13 @@ struct TerminalScreen: View {
                         Button { shareText = session.transcript() } label: { Label("Share Output", systemImage: "square.and.arrow.up") }
                         if let dir = session.directory, model.environment.hostURL(forGuestPath: dir) != nil {
                             Button {
-                                model.filesPath = dir
-                                model.tab = .files
+                                scene.filesPath = dir
+                                scene.tab = .files
                             } label: { Label("Show in Files", systemImage: "folder") }
                         }
                     }
                     Section {
-                        Button(role: .destructive) { model.sessions.close(session) } label: {
+                        Button(role: .destructive) { model.close(session) } label: {
                             Label("Close Tab", systemImage: "xmark")
                         }
                     }
@@ -101,8 +138,7 @@ struct TerminalScreen: View {
                     Label("More", systemImage: "ellipsis.circle")
                 }
             }
-            Button { model.newTab() } label: { Label("New Tab", systemImage: "plus") }
-                .keyboardShortcut("t", modifiers: .command)
+            Button { model.newTab(in: scene) } label: { Label("New Tab", systemImage: "plus") }
         }
     }
 
@@ -123,6 +159,54 @@ struct TerminalScreen: View {
     }
 }
 
+/// One terminal plus its status cards. In a split, the focused pane is outlined.
+struct TerminalPane: View {
+    @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
+    let session: TerminalSession
+    let pane: SceneState.Pane
+
+    var body: some View {
+        let split = scene.isWide && scene.splitID != nil
+        let isFocused = !split || scene.focusedPane == pane
+        VStack(spacing: 0) {
+            if split {
+                HStack(spacing: 6) {
+                    Circle().fill(isFocused ? Color.accentColor : Color.secondary.opacity(0.4)).frame(width: 7, height: 7)
+                    Text(session.title).font(.caption.weight(isFocused ? .semibold : .regular)).lineLimit(1)
+                    Spacer()
+                    if pane == .secondary {
+                        Button {
+                            scene.splitID = nil
+                            scene.focusedPane = .primary
+                            model.updateVisibility()
+                        } label: { Image(systemName: "xmark").font(.caption2.weight(.bold)) }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Close split pane")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(.bar)
+                .contentShape(.rect)
+                .onTapGesture { scene.focusedPane = pane }
+            }
+            ZStack(alignment: .top) {
+                TerminalHostView(session: session, model: model, focus: isFocused, reclaimToken: scene.reclaimToken)
+                    .id(session.id)
+                    .ignoresSafeArea(.container, edges: .bottom)
+                StatusCards(session: session)
+            }
+        }
+        .overlay {
+            if split && isFocused {
+                Rectangle().strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 1.5).allowsHitTesting(false)
+            }
+        }
+        .simultaneousGesture(TapGesture().onEnded { if split { scene.focusedPane = pane } })
+    }
+}
+
 private struct ShareItem: Identifiable {
     let text: String
     var id: Int { text.hashValue }
@@ -131,6 +215,7 @@ private struct ShareItem: Identifiable {
 /// Horizontal list of tabs with busy/exited indicators.
 struct TabStrip: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -140,7 +225,7 @@ struct TabStrip: View {
                         TabChip(session: session, index: index)
                             .id(session.id)
                     }
-                    Button { model.newTab() } label: {
+                    Button { model.newTab(in: scene) } label: {
                         Image(systemName: "plus")
                             .font(.footnote.weight(.semibold))
                             .frame(width: 30, height: 30)
@@ -151,48 +236,33 @@ struct TabStrip: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
-            .onChange(of: model.sessions.selectedID) { _, id in
+            .onChange(of: scene.focusedSessionID) { _, id in
                 withAnimation { proxy.scrollTo(id) }
             }
         }
         .background(.bar)
-        .background(hiddenShortcuts)
-    }
-
-    /// ⌘1...⌘9 and ⌘⇧[ / ⌘⇧] for hardware keyboards.
-    private var hiddenShortcuts: some View {
-        ZStack {
-            ForEach(1..<10) { number in
-                Button("") { model.sessions.select(index: number - 1) }
-                    .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .command)
-            }
-            Button("") { model.sessions.selectNext(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
-            Button("") { model.sessions.selectNext(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
-            Button("") { if let s = model.sessions.selected { model.sessions.close(s) } }
-                .keyboardShortcut("w", modifiers: .command)
-            Button("") { model.sessionRequestsFontSizeChange(1) }.keyboardShortcut("+", modifiers: .command)
-            Button("") { model.sessionRequestsFontSizeChange(-1) }.keyboardShortcut("-", modifiers: .command)
-        }
-        .opacity(0)
-        .accessibilityHidden(true)
     }
 }
 
 struct TabChip: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
     let session: TerminalSession
     let index: Int
 
     var body: some View {
-        let selected = model.sessions.selectedID == session.id
+        let focused = scene.focusedSessionID == session.id
+        let visible = scene.visibleSessionIDs.contains(session.id)
         HStack(spacing: 6) {
             indicator
             Text(session.title)
-                .font(.footnote.weight(selected ? .semibold : .regular))
+                .font(.footnote.weight(focused ? .semibold : .regular))
                 .lineLimit(1)
                 .frame(maxWidth: 150)
-            if selected {
-                Button { model.sessions.close(session) } label: {
+            if focused {
+                Button { model.close(session) } label: {
                     Image(systemName: "xmark").font(.caption2.weight(.bold))
                 }
                 .buttonStyle(.plain)
@@ -202,17 +272,29 @@ struct TabChip: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(selected ? Color.accentColor.opacity(0.18) : Color(uiColor: .secondarySystemFill), in: .capsule)
-        .overlay(Capsule().strokeBorder(selected ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1))
+        .background(focused ? Color.accentColor.opacity(0.18) : visible ? Color.accentColor.opacity(0.08) : Color(uiColor: .secondarySystemFill), in: .capsule)
+        .overlay(Capsule().strokeBorder(focused ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1))
         .contentShape(.capsule)
-        .onTapGesture { model.sessions.selectedID = session.id }
+        .onTapGesture { scene.show(session.id) }
         .contextMenu {
+            if scene.isWide {
+                Button {
+                    scene.splitID = session.id
+                    if scene.selectedID == session.id { scene.selectedID = model.sessions.id(after: session.id, step: 1) }
+                    scene.focusedPane = .secondary
+                    model.updateVisibility()
+                } label: { Label("Show in Split Pane", systemImage: "rectangle.split.2x1") }
+            }
+            if supportsMultipleWindows {
+                Button { openWindow(value: session.id) } label: { Label("Open in New Window", systemImage: "macwindow.badge.plus") }
+            }
             Button { session.restart() } label: { Label("Restart", systemImage: "arrow.clockwise") }
-            Button(role: .destructive) { model.sessions.close(session) } label: { Label("Close", systemImage: "xmark") }
+            Button(role: .destructive) { model.close(session) } label: { Label("Close", systemImage: "xmark") }
         }
+        .draggable(session.id.uuidString)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Tab \(index + 1), \(session.title)\(session.activity.isBusy ? ", running" : "")")
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(focused ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -232,7 +314,6 @@ struct TabChip: View {
     }
 }
 
-/// Cards over the terminal: recipe progress, exited shell, pending link.
 struct StatusCards: View {
     @Environment(AppModel.self) private var model
     let session: TerminalSession
@@ -264,7 +345,7 @@ struct StatusCards: View {
                         .font(.subheadline)
                     Spacer()
                     Button("Restart") { session.restart() }.buttonStyle(.borderedProminent).controlSize(.small)
-                    Button("Close") { model.sessions.close(session) }.buttonStyle(.bordered).controlSize(.small)
+                    Button("Close") { model.close(session) }.buttonStyle(.bordered).controlSize(.small)
                 }
                 .padding(10)
                 .background(.regularMaterial, in: .rect(cornerRadius: 12))
@@ -313,6 +394,7 @@ struct BootingView: View {
 
 struct EmptyTerminalView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
 
     var body: some View {
         ContentUnavailableView {
@@ -320,8 +402,8 @@ struct EmptyTerminalView: View {
         } description: {
             Text("Open a shell, or run a recipe to set something up.")
         } actions: {
-            Button("New Tab") { model.newTab() }.buttonStyle(.borderedProminent)
-            Button("Browse Recipes") { model.tab = .recipes }
+            Button("New Tab") { model.newTab(in: scene) }.buttonStyle(.borderedProminent)
+            Button("Browse Recipes") { scene.tab = .recipes }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))

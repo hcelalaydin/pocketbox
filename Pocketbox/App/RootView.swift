@@ -3,9 +3,10 @@ import UIKit
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
 
     var body: some View {
-        @Bindable var model = model
+        @Bindable var scene = scene
         Group {
             if model.hasCompletedOnboarding {
                 MainTabs()
@@ -14,14 +15,10 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .top) { ToastView() }
-        .alert("Open in Safari?",
-               isPresented: Binding(get: { model.linkRequest != nil }, set: { if !$0 { model.linkRequest = nil } }),
-               presenting: model.linkRequest) { request in
-            Button("Open in Safari") { model.open(request.url) }
-            Button("Copy Link") { UIPasteboard.general.url = request.url }
-            Button("Cancel", role: .cancel) {}
-        } message: { request in
-            Text("A program in \(request.sessionTitle) wants to open a page on \(request.url.host() ?? "the web").")
+        .sheet(item: Binding(get: { scene.browserURL.map(IdentifiedURL.init) }, set: { scene.browserURL = $0?.url })) { item in
+            SafariSheet(url: item.url)
+                .ignoresSafeArea()
+                .presentationSizing(.page)
         }
         .alert("Linux stopped unexpectedly last time",
                isPresented: Binding(get: { model.environment.lastCrashMessage != nil },
@@ -37,10 +34,11 @@ struct RootView: View {
 /// Tab bar on iPhone, sidebar on iPad (sidebarAdaptable).
 struct MainTabs: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
 
     var body: some View {
-        @Bindable var model = model
-        TabView(selection: $model.tab) {
+        @Bindable var scene = scene
+        TabView(selection: $scene.tab) {
             Tab("Terminal", systemImage: "apple.terminal", value: AppModel.Tab.terminal) {
                 TerminalScreen()
             }
@@ -60,19 +58,22 @@ struct MainTabs: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
-        .sheet(isPresented: $model.showPalette) { CommandPalette() }
-        .onChange(of: model.tab) { _, tab in
+        .sheet(isPresented: $scene.showPalette) { CommandPalette() }
+        .onChange(of: scene.tab) { _, tab in
             // The terminal keeps keyboard focus otherwise, and its key bar would float over other tabs.
             if tab != .terminal {
-                for session in model.sessions.sessions where session.terminalView.isFirstResponder {
-                    _ = session.terminalView.resignFirstResponder()
+                for id in [scene.selectedID, scene.splitID].compactMap({ $0 }) {
+                    if let view = model.sessions.session(id)?.terminalView, view.isFirstResponder {
+                        _ = view.resignFirstResponder()
+                    }
                 }
             }
+            model.updateVisibility()
         }
     }
 }
 
-/// Small transient banner, optionally with one action ("Open in Safari").
+/// Small transient banner, optionally with one action ("Open").
 struct ToastView: View {
     @Environment(AppModel.self) private var model
 
@@ -99,6 +100,7 @@ struct ToastView: View {
             .padding(.vertical, 10)
             .background(.regularMaterial, in: .capsule)
             .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+            .frame(maxWidth: 520)
             .padding(.horizontal, 16)
             .padding(.top, 6)
             .transition(.move(edge: .top).combined(with: .opacity))

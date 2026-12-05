@@ -71,6 +71,8 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 /// Host directory mounted read-write into the guest (visible in the Files app).
 @property (nullable, copy) NSURL *projectsDirectory;
 @property (copy) NSString *projectsMountPoint;
+/// Extra host directories mounted read-write into the guest: guest path -> host URL.
+@property (copy) NSDictionary<NSString *, NSURL *> *extraMounts;
 @property (copy) NSString *hostname;
 @property (copy) NSString *versionString;
 /// Guest path -> contents written before init starts (parents are created).
@@ -122,6 +124,9 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 
 /// TCP sockets in LISTEN state owned by this app (guest sockets are host sockets).
 + (NSArray<PBListeningSocket *> *)listeningSockets;
+
+/// IPv4 default gateway of the host, if the routing table is readable.
++ (nullable NSString *)defaultGatewayIPv4;
 
 + (uint64_t)hostMemoryFootprint;
 + (uint64_t)hostMemoryAvailable;

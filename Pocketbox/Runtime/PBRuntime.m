@@ -34,6 +34,7 @@
 #include <os/proc.h>
 #include <sys/resource.h>
 #include <errno.h>
+#include <sys/sysctl.h>
 
 #include "kernel/init.h"
 #include "kernel/calls.h"
@@ -347,6 +348,7 @@ static void pb_progress_trampoline(void *cookie, double progress, const char *me
 - (instancetype)init {
     if (self = [super init]) {
         _projectsMountPoint = @"/root/projects";
+        _extraMounts = @{};
         _hostname = @"pocketbox";
         _versionString = @"Pocketbox";
         _files = @{};
@@ -500,6 +502,8 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
     dispatch_sync(self.kernelQueue, ^{
         if (self.booted)
             return;
+        // Read-only route netlink (ip addr / ip link) backed by the host's interfaces.
+        setenv("ISH_NETLINK_STUB", "1", 1);
         proc_ish_version = strdup(config.versionString.UTF8String);
         uname_hostname_override = strdup(config.hostname.UTF8String);
 
@@ -549,6 +553,13 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
                                     config.projectsMountPoint.fileSystemRepresentation, "", 0);
             if (mountErr < 0)
                 NSLog(@"Pocketbox: projects mount failed (%d)", mountErr);
+        }
+
+        for (NSString *point in config.extraMounts) {
+            mkdir_p(point.fileSystemRepresentation);
+            int mountErr = do_mount(&realfs, config.extraMounts[point].fileSystemRepresentation, point.fileSystemRepresentation, "", 0);
+            if (mountErr < 0)
+                NSLog(@"Pocketbox: mount of %@ failed (%d)", point, mountErr);
         }
 
         [self writeResolvConf];
@@ -805,6 +816,67 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
         [seen addObject:key];
         [result addObject:socket];
     }
+    return result;
+}
+
+// The iOS SDK does not ship <net/route.h>; these mirror the stable Darwin ABI.
+struct pb_rt_metrics {
+    uint32_t rmx_locks, rmx_mtu, rmx_hopcount;
+    int32_t rmx_expire;
+    uint32_t rmx_recvpipe, rmx_sendpipe, rmx_ssthresh, rmx_rtt, rmx_rttvar, rmx_pksent, rmx_state;
+    uint32_t rmx_filler[3];
+};
+struct pb_rt_msghdr {
+    unsigned short rtm_msglen;
+    unsigned char rtm_version, rtm_type;
+    unsigned short rtm_index;
+    int rtm_flags, rtm_addrs;
+    pid_t rtm_pid;
+    int rtm_seq, rtm_errno, rtm_use;
+    uint32_t rtm_inits;
+    struct pb_rt_metrics rtm_rmx;
+};
+#define PB_NET_RT_FLAGS 2
+#define PB_RTF_GATEWAY 0x2
+#define PB_RTA_DST 0x1
+#define PB_RTA_GATEWAY 0x2
+#define PB_RTAX_MAX 8
+#define PB_SA_ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
+
++ (NSString *)defaultGatewayIPv4 {
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, PB_NET_RT_FLAGS, PB_RTF_GATEWAY};
+    size_t needed = 0;
+    if (sysctl(mib, 6, NULL, &needed, NULL, 0) != 0 || needed == 0)
+        return nil;
+    char *buffer = malloc(needed);
+    if (buffer == NULL)
+        return nil;
+    NSString *result = nil;
+    if (sysctl(mib, 6, buffer, &needed, NULL, 0) == 0) {
+        for (char *next = buffer; next < buffer + needed && result == nil; ) {
+            struct pb_rt_msghdr *rtm = (struct pb_rt_msghdr *) next;
+            if (rtm->rtm_msglen == 0)
+                break;
+            struct sockaddr *sa = (struct sockaddr *) (rtm + 1);
+            struct sockaddr *addrs[PB_RTAX_MAX] = {0};
+            for (int i = 0; i < PB_RTAX_MAX; i++) {
+                if (rtm->rtm_addrs & (1 << i)) {
+                    addrs[i] = sa;
+                    sa = (struct sockaddr *) ((char *) sa + PB_SA_ROUNDUP(sa->sa_len));
+                }
+            }
+            struct sockaddr *dst = addrs[0], *gw = addrs[1];
+            if ((rtm->rtm_addrs & (PB_RTA_DST | PB_RTA_GATEWAY)) == (PB_RTA_DST | PB_RTA_GATEWAY) &&
+                    dst && gw && dst->sa_family == AF_INET && gw->sa_family == AF_INET &&
+                    ((struct sockaddr_in *) dst)->sin_addr.s_addr == INADDR_ANY) {
+                char host[INET_ADDRSTRLEN];
+                if (inet_ntop(AF_INET, &((struct sockaddr_in *) gw)->sin_addr, host, sizeof(host)))
+                    result = [NSString stringWithUTF8String:host];
+            }
+            next += rtm->rtm_msglen;
+        }
+    }
+    free(buffer);
     return result;
 }
 

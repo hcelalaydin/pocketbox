@@ -44,7 +44,8 @@ final class TerminalSession: NSObject, Identifiable {
     private(set) var progress: Progress?
     var pendingURL: URL?
     var hasUnseenOutput = false
-    var isSelected = false { didSet { if isSelected { hasUnseenOutput = false } } }
+    /// On screen in some window.
+    var isVisible = false { didSet { if isVisible { hasUnseenOutput = false } } }
 
     @ObservationIgnored let terminalView: TerminalView
     @ObservationIgnored weak var host: TerminalSessionHost?
@@ -205,7 +206,7 @@ extension TerminalSession: @preconcurrency PBTerminalChannelDelegate {
                 }
             }
         }
-        if !isSelected { hasUnseenOutput = true }
+        if !isVisible { hasUnseenOutput = true }
     }
 
     func channel(_ channel: PBTerminalChannel, processDidExitWithCode code: Int32) {

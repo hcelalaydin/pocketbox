@@ -4,6 +4,7 @@ import SwiftUI
 /// in the background while the user answers three short questions.
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     @State private var step = 0
     @State private var starter: Starter = .claude
     @State private var machineName = "pocketbox"
@@ -208,7 +209,7 @@ struct OnboardingView: View {
     private func finish(enableJournal: Bool) {
         if enableJournal { model.keepAlive.enableJournal() }
         model.hasCompletedOnboarding = true
-        model.tab = .terminal
+        scene.tab = .terminal
         let recipeID = starter.recipeID
         Task {
             // Wait for Linux, then open the first tab with the chosen recipe running.
@@ -217,9 +218,9 @@ struct OnboardingView: View {
                 try? await Task.sleep(for: .milliseconds(200))
             }
             if let recipeID, let recipe = model.recipes.recipe(recipeID) {
-                model.run(recipe: recipe)
+                model.run(recipe: recipe, in: scene)
             } else {
-                model.newTab()
+                model.newTab(in: scene)
             }
         }
     }

@@ -23,6 +23,8 @@ final class LinuxEnvironment {
     var lastCrashMessage: String?
 
     let settings: EnvironmentSettings
+    /// Extra host folders mounted into Linux (guest path -> host URL), set before start().
+    var extraMounts: [String: URL] = [:]
 
     init(settings: EnvironmentSettings) {
         self.settings = settings
@@ -60,6 +62,7 @@ final class LinuxEnvironment {
         let projects = AppPaths.projects
         let version = "Pocketbox \(Bundle.main.shortVersion) (ios-linuxkit)"
         let guest = GuestFiles.all(hostname: hostname)
+        let mounts = extraMounts
 
         phase = .booting
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -89,6 +92,7 @@ final class LinuxEnvironment {
                 config.versionString = version
                 config.files = guest.files
                 config.fileModes = guest.modes
+                config.extraMounts = mounts
                 try PBRuntime.shared().boot(with: config)
                 let release = (try? String(contentsOf: root.appending(path: "data/etc/alpine-release"), encoding: .utf8))?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

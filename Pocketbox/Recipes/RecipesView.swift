@@ -75,6 +75,7 @@ struct RecipeRow: View {
 
 struct RecipeDetailView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     let recipe: Recipe
     @State private var editing = false
     @State private var draft = ""
@@ -86,7 +87,7 @@ struct RecipeDetailView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     RecipeRow(recipe: recipe)
                     Button {
-                        model.run(recipe: recipe)
+                        model.run(recipe: recipe, in: scene)
                     } label: {
                         Label("Run in New Tab", systemImage: "play.fill")
                             .frame(maxWidth: .infinity)

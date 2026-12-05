@@ -106,6 +106,10 @@ final class AppearanceSettings {
     }
     var hapticKeys: Bool { didSet { defaults.set(hapticKeys, forKey: "terminal.hapticKeys") } }
     var optionAsMeta: Bool { didSet { defaults.set(optionAsMeta, forKey: "terminal.optionAsMeta") } }
+    /// Open web links in the in-app browser (and the iPad side preview) instead of Safari.
+    var openLinksInApp: Bool { didSet { defaults.set(openLinksInApp, forKey: "links.inApp") } }
+    /// Hide the key bar when a hardware keyboard is connected.
+    var hideKeyBarWithKeyboard: Bool { didSet { defaults.set(hideKeyBarWithKeyboard, forKey: "terminal.hideKeyBarWithKeyboard") } }
 
     private let defaults = UserDefaults.standard
 
@@ -117,6 +121,8 @@ final class AppearanceSettings {
         keepScreenAwake = defaults.object(forKey: "terminal.keepAwake") as? Bool ?? false
         hapticKeys = defaults.object(forKey: "terminal.hapticKeys") as? Bool ?? true
         optionAsMeta = defaults.object(forKey: "terminal.optionAsMeta") as? Bool ?? true
+        openLinksInApp = defaults.object(forKey: "links.inApp") as? Bool ?? true
+        hideKeyBarWithKeyboard = defaults.object(forKey: "terminal.hideKeyBarWithKeyboard") as? Bool ?? false
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
     }
 

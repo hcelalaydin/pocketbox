@@ -69,3 +69,25 @@ The Claude Code recipe follows the official setup guide: the apk key is download
 ## D12. Entitlements
 
 `Pocketbox.entitlements` is empty so the app installs with a free Apple ID. `Pocketbox-ExtendedMemory.entitlements` adds `increased-memory-limit` and `extended-virtual-addressing`; switch `CODE_SIGN_ENTITLEMENTS` to it once your (paid) App ID has those capabilities. Claude Code wants 4 GB+, so this matters on device.
+
+## D13. Full network access, the iOS way
+
+Goal: use the network from Linux the way you would on a computer (for example, ask Claude Code to map the home Wi-Fi).
+- Guest sockets are host sockets, so outgoing TCP/UDP, DNS, SSH and servers on 0.0.0.0 already work. Raw ICMP is translated by the runtime to iOS's unprivileged ICMP datagram socket, so `ping` works.
+- The runtime's read-only route netlink is switched on (`ISH_NETLINK_STUB=1`), so `ip addr` / `ip link` show the real interfaces.
+- iOS hides the routing table and ARP from apps' Linux side. The app reads the default gateway through `sysctl(NET_RT_FLAGS)` and writes `/run/pocketbox/network` (shell variables) and `network.txt`. An `ip` wrapper synthesises `ip route` from it.
+- Raw sockets, packet capture and ARP are impossible on iOS (no root, no BPF). So LAN discovery runs natively in the app (`LANScanner`: one ICMP echo per address, TCP connect probes for hosts that ignore ping, reverse DNS) and is exposed to Linux as `pocketbox-lan-scan`. A /24 takes about 7 s. Running 254 `ping` processes under the interpreter would be far slower.
+- Multicast from Linux needs Apple's multicast entitlement (approval required). Bonjour browsing through `NetServiceBrowser` needs only the declared service types (`NSBonjourServices`), so `pocketbox-discover` asks the app.
+- `NMAP_UNPRIVILEGED=1` makes nmap use connect scans instead of failing on raw sockets.
+- `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory location on Linux) tells Claude Code about these tools and limits, so it picks the right commands by itself.
+
+## D14. App/Linux bridge without a terminal
+
+`/run/pocketbox` is a host folder mounted with realfs. `pocketbox-request` writes `requests/<id>.req` (one argument per line); the app watches the folder (DispatchSource plus a 1 s timer), answers in `responses/<id>.out` (atomic rename). Used for open, notify, discover, scan and net. Needed because programs started by an AI agent have no controlling terminal, so the OSC escape route (D7) does not reach the app.
+
+## D15. Windows, panes and the in-app browser
+
+- Multiple windows on iPad (`UIApplicationSupportsMultipleScenes`). Linux and the tabs are shared; each window has its own `SceneState` (section, selected tab, split pane, preview, browser). "Open in New Window" on a tab uses a value-based `WindowGroup(for: UUID.self)`.
+- A terminal view can only be in one window. If another window takes it, the first shows "Open in another window, tap to show it here", and takes it back when it becomes active.
+- Split pane (⌘D) and a live preview pane for local dev servers (WKWebView, `NSAllowsLocalNetworking`) on regular-width layouts. Menu bar commands for all shortcuts.
+- Links open in an `SFSafariViewController` sheet by default (user's request). It uses Safari's engine, so OAuth sign-ins (Claude, Google, GitHub) work, unlike a plain web view. Settings > Links switches back to the Safari app. App Review has rejected in-app previews of generated apps before (see RISK_REGISTER), so an App Store build should default this to off.

@@ -2,9 +2,11 @@ import Foundation
 import Observation
 import SwiftUI
 import UIKit
+import GameController
 
 /// The app's single source of truth. Owns Linux, the tabs and every service,
 /// and implements the callbacks sessions make into the rest of the app.
+/// Window-specific state (selected tab, panes, browser) lives in SceneState.
 @Observable
 final class AppModel {
     enum Tab: String, Hashable, CaseIterable {
@@ -20,22 +22,11 @@ final class AppModel {
         static func == (lhs: Toast, rhs: Toast) -> Bool { lhs.id == rhs.id }
     }
 
-    /// A URL a guest program wants to open; the user confirms first.
-    struct LinkRequest: Identifiable {
-        let id = UUID()
-        let url: URL
-        let sessionTitle: String
-    }
-
-    var tab: Tab = .terminal
     var toast: Toast?
-    var linkRequest: LinkRequest?
-    var showPalette = false
-    /// A guest directory the Files tab should open next (from "Show in Files").
-    var filesPath: String?
     var hasCompletedOnboarding: Bool {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "onboarding.done") }
     }
+    private(set) var hardwareKeyboardConnected = GCKeyboard.coalesced != nil
 
     let settings = EnvironmentSettings()
     let appearance = AppearanceSettings()
@@ -45,25 +36,85 @@ final class AppModel {
     let recipes = RecipeStore()
     let snippets = SnippetStore()
     let journal = SessionJournal()
+    let discovery = DeviceDiscovery()
+    let bridge: GuestBridge
     let keepAlive: KeepAliveManager
     @ObservationIgnored let notifier = Notifier()
+
+    /// Open windows. The most recently active one receives app-initiated actions.
+    @ObservationIgnored private var scenes = NSHashTable<SceneState>.weakObjects()
+    @ObservationIgnored private(set) weak var activeScene: SceneState?
 
     init() {
         environment = LinuxEnvironment(settings: settings)
         sessions = SessionStore(environment: environment, appearance: appearance)
         keepAlive = KeepAliveManager(journal: journal)
+        bridge = GuestBridge(discovery: discovery)
         hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "onboarding.done")
         sessions.host = self
         keepAlive.configure { [weak self] in (self?.sessions.busyCount ?? 0) > 0 }
         ports.onNewPort = { [weak self] port in self?.announce(port) }
+        bridge.onOpenURL = { [weak self] url in self?.open(url, in: nil, fromProgram: true) }
+        bridge.onNotify = { [weak self] title, body in self?.notifier.post(title: title, body: body) }
+        bridge.onNetworkChange = { PBRuntime.shared().refreshDNS() }
+        environment.extraMounts = [GuestBridge.guestPath: GuestBridge.hostDirectory]
+        NotificationCenter.default.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hardwareKeyboardConnected = true }
+        }
+        NotificationCenter.default.addObserver(forName: .GCKeyboardDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hardwareKeyboardConnected = GCKeyboard.coalesced != nil }
+        }
+    }
+
+    // MARK: Windows
+
+    func register(_ scene: SceneState) {
+        scenes.add(scene)
+        if activeScene == nil { activeScene = scene }
+        if scene.selectedID == nil {
+            scene.selectedID = sessions.sessions.first { id in !allScenes.contains { $0 !== scene && $0.visibleSessionIDs.contains(id.id) } }?.id
+                ?? sessions.sessions.last?.id
+        }
+        updateVisibility()
+    }
+
+    func unregister(_ scene: SceneState) {
+        scenes.remove(scene)
+        if activeScene === scene { activeScene = allScenes.first }
+        updateVisibility()
+    }
+
+    func activate(_ scene: SceneState) {
+        activeScene = scene
+        scene.reclaimToken += 1
+    }
+
+    var allScenes: [SceneState] { scenes.allObjects }
+
+    private func target(_ scene: SceneState?) -> SceneState? { scene ?? activeScene ?? allScenes.first }
+
+    /// Marks which sessions are on screen somewhere (for unseen-output dots).
+    func updateVisibility() {
+        let visible = allScenes.reduce(into: Set<UUID>()) { $0.formUnion($1.visibleSessionIDs) }
+        for session in sessions.sessions { session.isVisible = visible.contains(session.id) }
+    }
+
+    func isOnScreen(_ session: TerminalSession) -> Bool {
+        UIApplication.shared.applicationState == .active && session.isVisible
     }
 
     // MARK: Startup
 
+    @ObservationIgnored private var launched = false
+
     func launch() {
+        guard !launched else { return }
+        launched = true
+        bridge.prepare()
         environment.start()
         if hasCompletedOnboarding && sessions.sessions.isEmpty {
-            sessions.open()
+            let session = sessions.open()
+            for scene in allScenes where scene.selectedID == nil { scene.selectedID = session.id }
         }
     }
 
@@ -71,43 +122,106 @@ final class AppModel {
     func linuxDidStart() {
         sessions.startPendingSessions()
         ports.start()
+        bridge.start()
+        bridge.refreshNetwork()
         keepAlive.beginIfPossible()
     }
 
-    // MARK: Actions
+    // MARK: Tabs
 
-    func newTab(directory: String? = nil) {
-        sessions.open(directory: directory)
+    @discardableResult
+    func newTab(directory: String? = nil, in scene: SceneState? = nil, split: Bool = false) -> TerminalSession {
+        let session = sessions.open(directory: directory)
         journal.record(.sessionStarted, directory.map { "Shell in \(Formatting.displayPath($0))" } ?? "New shell")
-        tab = .terminal
+        place(session, in: scene, split: split)
         keepAlive.beginIfPossible()
+        return session
     }
 
-    func run(recipe: Recipe) {
+    func run(recipe: Recipe, in scene: SceneState? = nil) {
         guard environment.phase.isRunning else {
             showToast("Linux is still starting. Try again in a moment.", symbol: "hourglass")
             return
         }
         do {
             let command = try recipes.prepareRun(recipe, in: environment)
-            sessions.open(purpose: recipe.name, command: command, extraEnvironment: ["PB_QUIET": "1"])
+            let session = sessions.open(purpose: recipe.name, command: command, extraEnvironment: ["PB_QUIET": "1"])
+            place(session, in: scene, split: false)
             journal.record(.recipeRun, recipe.name)
             notifier.requestAuthorizationIfNeeded()
-            tab = .terminal
             keepAlive.beginIfPossible()
         } catch {
             showToast("Could not start the recipe: \(error.localizedDescription)", symbol: "exclamationmark.triangle")
         }
     }
 
-    /// Runs a one-off command in a new tab, e.g. "Extract here" in Files.
-    func runInNewTab(_ command: String, title: String, directory: String?) {
-        sessions.open(purpose: title, command: command, directory: directory, extraEnvironment: ["PB_QUIET": "1"])
-        tab = .terminal
+    /// Runs a one-off command in a new tab, e.g. "Extract here" in Files or a network scan.
+    func runInNewTab(_ command: String, title: String, directory: String?, in scene: SceneState? = nil) {
+        let session = sessions.open(purpose: title, command: command, directory: directory, extraEnvironment: ["PB_QUIET": "1"])
+        place(session, in: scene, split: false)
     }
 
-    func open(_ url: URL) {
-        UIApplication.shared.open(url)
+    private func place(_ session: TerminalSession, in scene: SceneState?, split: Bool) {
+        guard let scene = target(scene) else { return }
+        scene.tab = .terminal
+        if split && scene.isWide {
+            scene.splitID = session.id
+            scene.focusedPane = .secondary
+        } else {
+            scene.show(session.id)
+        }
+        updateVisibility()
+    }
+
+    func close(_ session: TerminalSession) {
+        let index = sessions.sessions.firstIndex { $0.id == session.id }
+        sessions.close(session)
+        let remaining = sessions.sessions
+        for scene in allScenes {
+            if scene.splitID == session.id {
+                scene.splitID = nil
+                scene.focusedPane = .primary
+            }
+            if scene.selectedID == session.id {
+                if let split = scene.splitID {
+                    scene.selectedID = split
+                    scene.splitID = nil
+                } else if let index, !remaining.isEmpty {
+                    scene.selectedID = remaining[min(index, remaining.count - 1)].id
+                } else {
+                    scene.selectedID = nil
+                }
+            }
+        }
+        updateVisibility()
+    }
+
+    // MARK: Links
+
+    /// Opens a link. With the in-app browser on, local dev servers go to the
+    /// side preview on iPad and everything else to a Safari sheet inside the app.
+    func open(_ url: URL, in scene: SceneState? = nil, fromProgram: Bool = false, forceSafari: Bool = false) {
+        if !forceSafari, appearance.openLinksInApp, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+           let scene = target(scene) {
+            if Self.isLocal(url), scene.isWide, scene.tab == .terminal {
+                scene.previewURL = url
+            } else {
+                scene.browserURL = url
+            }
+        } else {
+            UIApplication.shared.open(url)
+        }
+        if fromProgram && UIApplication.shared.applicationState != .active {
+            notifier.post(title: "A program wants to open a page", body: url.host() ?? url.absoluteString)
+        }
+    }
+
+    static func isLocal(_ url: URL) -> Bool {
+        guard let host = url.host()?.lowercased() else { return false }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))
     }
 
     func showToast(_ message: String, symbol: String = "info.circle", actionTitle: String? = nil,
@@ -122,24 +236,27 @@ final class AppModel {
 
     private func announce(_ port: PortMonitor.Port) {
         journal.record(.serverStarted, "Port \(port.port)" + (port.hint.map { " (\($0))" } ?? ""))
-        notifier.post(title: "Server running on port \(port.port)", body: "Open http://localhost:\(port.port) in Safari.")
-        showToast("Server on port \(port.port)", symbol: "network", actionTitle: "Open in Safari") { [weak self] in
+        notifier.post(title: "Server running on port \(port.port)", body: "Open http://localhost:\(port.port) to see it.")
+        showToast("Server on port \(port.port)", symbol: "network", actionTitle: "Open") { [weak self] in
             self?.open(port.localURL)
         }
     }
 
-    // MARK: Scene phase
+    // MARK: App lifecycle
 
-    func sceneDidEnterBackground() {
+    func appDidEnterBackground() {
         keepAlive.appDidEnterBackground(runningSessions: sessions.aliveCount)
         ports.stop()
     }
 
-    func sceneDidBecomeActive() {
+    func appDidBecomeActive() {
         keepAlive.appWillEnterForeground()
-        environment.phase.isRunning ? ports.start() : ()
+        if environment.phase.isRunning {
+            ports.start()
+            bridge.refreshNetwork()
+        }
         PBRuntime.shared().refreshDNS()
-        UIApplication.shared.applicationIconBadgeNumber = 0
+        UNUserNotificationCenterBadge.clear()
     }
 }
 
@@ -147,20 +264,13 @@ final class AppModel {
 
 extension AppModel: TerminalSessionHost {
     func session(_ session: TerminalSession, wantsToOpen url: URL, userInitiated: Bool) {
-        if userInitiated {
-            open(url)
-        } else {
-            // Programs (claude login, xdg-open) ask; the user decides.
-            linkRequest = LinkRequest(url: url, sessionTitle: session.title)
-            notifier.post(title: "\(session.title) wants to open a link", body: url.host() ?? url.absoluteString,
-                          sessionID: session.id)
-        }
+        open(url, fromProgram: !userInitiated)
     }
 
     func session(_ session: TerminalSession, finishedCommandAfter duration: TimeInterval) {
         notifier.post(title: "Command finished", body: "\(session.title) finished after \(Formatting.duration(duration)).",
                       sessionID: session.id)
-        if !session.isSelected || tab != .terminal {
+        if !isOnScreen(session) {
             showToast("\(session.title) finished (\(Formatting.duration(duration)))", symbol: "checkmark.circle")
         }
     }
@@ -182,5 +292,13 @@ extension AppModel: TerminalSessionHost {
     func sessionRequestsFontSizeChange(_ delta: Double) {
         appearance.adjustFontSize(by: delta)
         sessions.applyAppearance()
+    }
+}
+
+import UserNotifications
+
+enum UNUserNotificationCenterBadge {
+    @MainActor static func clear() {
+        UNUserNotificationCenter.current().setBadgeCount(0)
     }
 }

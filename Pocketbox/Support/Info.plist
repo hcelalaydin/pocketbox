@@ -30,10 +30,55 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+		<string>_https._tcp</string>
+		<string>_ssh._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+		<string>_smb._tcp</string>
+		<string>_afpovertcp._tcp</string>
+		<string>_nfs._tcp</string>
+		<string>_adisk._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_spotify-connect._tcp</string>
+		<string>_sonos._tcp</string>
+		<string>_ipp._tcp</string>
+		<string>_ipps._tcp</string>
+		<string>_printer._tcp</string>
+		<string>_pdl-datastream._tcp</string>
+		<string>_uscan._tcp</string>
+		<string>_scanner._tcp</string>
+		<string>_hap._tcp</string>
+		<string>_homekit._tcp</string>
+		<string>_matter._tcp</string>
+		<string>_companion-link._tcp</string>
+		<string>_device-info._tcp</string>
+		<string>_workstation._tcp</string>
+		<string>_rfb._tcp</string>
+		<string>_mqtt._tcp</string>
+		<string>_home-assistant._tcp</string>
+		<string>_esphomelib._tcp</string>
+		<string>_octoprint._tcp</string>
+		<string>_hue._tcp</string>
+		<string>_daap._tcp</string>
+		<string>_amzn-wplay._tcp</string>
+		<string>_androidtvremote2._tcp</string>
+		<string>_ftp._tcp</string>
+		<string>_rdp._tcp</string>
+		<string>_pocketbox._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Pocketbox does not use the camera.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Pocketbox needs local network access only when a dev server you start listens on all interfaces, so other devices on your Wi-Fi can open it.</string>
+	<string>Pocketbox lets the Linux tools you run reach devices on your network (ssh, ping, network scans) and lets your computer reach servers you start here.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Pocketbox uses your location only for the optional Session Journal, which records where your terminal sessions and dev servers ran. Locations never leave this device.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
@@ -46,7 +91,7 @@
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>

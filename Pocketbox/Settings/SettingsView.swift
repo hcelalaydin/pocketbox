@@ -23,12 +23,32 @@ struct SettingsView: View {
                     Toggle("Keep screen awake", isOn: $appearance.keepScreenAwake)
                     Toggle("Key bar haptics", isOn: $appearance.hapticKeys)
                     Toggle("Option key sends Meta", isOn: $appearance.optionAsMeta)
+                    Toggle("Hide key bar with a hardware keyboard", isOn: $appearance.hideKeyBarWithKeyboard)
                     NavigationLink("Snippets") { SnippetsEditor() }
                 }
                 .onChange(of: appearance.themeID) { _, _ in model.sessions.applyAppearance() }
                 .onChange(of: appearance.font) { _, _ in model.sessions.applyAppearance() }
                 .onChange(of: appearance.fontSize) { _, _ in model.sessions.applyAppearance() }
                 .onChange(of: appearance.optionAsMeta) { _, _ in model.sessions.applyAppearance() }
+
+                Section {
+                    Toggle("Open links inside Pocketbox", isOn: $appearance.openLinksInApp)
+                } header: {
+                    Text("Links")
+                } footer: {
+                    Text("Links and sign-in pages open in a Safari sheet inside the app. On iPad, local dev servers open in a live preview next to the terminal. Turn off to always use the Safari app.")
+                }
+
+                Section {
+                    NavigationLink { NetworkDevicesView() } label: { Label("Devices on this network", systemImage: "dot.radiowaves.left.and.right") }
+                    Button { model.open(URL(string: UIApplication.openSettingsURLString)!, forceSafari: true) } label: {
+                        Label("Local Network permission", systemImage: "lock.open")
+                    }
+                } header: {
+                    Text("Network")
+                } footer: {
+                    Text("Linux uses this device's network directly: SSH, ping, nmap -sT, and servers other devices can reach. iOS asks once for Local Network access; if scans find nothing, check it in Settings.")
+                }
 
                 Section {
                     NavigationLink { EnvironmentVariablesView() } label: {

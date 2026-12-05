@@ -8,6 +8,7 @@ import QuickLook
 /// filesystem, because changes there must go through Linux to stay consistent.
 struct FilesView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     @State private var location: Location = .projects
     @State private var path = NavigationPath()
     @AppStorage("help.files.dismissed") private var helpDismissed = false
@@ -66,13 +67,13 @@ struct FilesView: View {
             }
         }
         .onAppear(perform: openPendingPath)
-        .onChange(of: model.filesPath) { _, _ in openPendingPath() }
+        .onChange(of: scene.filesPath) { _, _ in openPendingPath() }
     }
 
     /// "Show in Files" from a terminal tab.
     private func openPendingPath() {
-        guard let guest = model.filesPath else { return }
-        model.filesPath = nil
+        guard let guest = scene.filesPath else { return }
+        scene.filesPath = nil
         guard model.environment.hostURL(forGuestPath: guest) != nil else { return }
         location = .projects
         var route = NavigationPath()
@@ -132,6 +133,7 @@ struct FileEntry: Identifiable, Hashable {
 
 struct FolderView<Header: View>: View {
     @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     let folder: URL
     let guestPath: String
     let readOnly: Bool
@@ -262,7 +264,7 @@ struct FolderView<Header: View>: View {
         Button { share(entry) } label: { Label(entry.isDirectory ? "Share as Zip" : "Share", systemImage: "square.and.arrow.up") }
         Button { UIPasteboard.general.string = childGuestPath(entry) } label: { Label("Copy Linux Path", systemImage: "doc.on.doc") }
         if entry.isDirectory {
-            Button { model.newTab(directory: childGuestPath(entry)) } label: { Label("Open Terminal Here", systemImage: "apple.terminal") }
+            Button { model.newTab(directory: childGuestPath(entry), in: scene) } label: { Label("Open Terminal Here", systemImage: "apple.terminal") }
         } else {
             if entry.isTextLike {
                 Button { editing = entry } label: { Label(readOnly ? "View" : "Edit", systemImage: "pencil") }
@@ -291,7 +293,7 @@ struct FolderView<Header: View>: View {
                 } label: { Label("Add", systemImage: "plus") }
             }
             Menu {
-                Button { model.newTab(directory: guestPath) } label: { Label("Open Terminal Here", systemImage: "apple.terminal") }
+                Button { model.newTab(directory: guestPath, in: scene) } label: { Label("Open Terminal Here", systemImage: "apple.terminal") }
                 Toggle(isOn: $showHidden) { Label("Show Hidden Files", systemImage: "eye") }
                 Toggle(isOn: $sortByDate) { Label("Sort by Date", systemImage: "calendar") }
                     .onChange(of: sortByDate) { _, _ in reload() }
@@ -424,7 +426,7 @@ struct FolderView<Header: View>: View {
         case "zip": command = "unzip -o \(name)"
         default: command = "tar -xf \(name)"
         }
-        model.runInNewTab(command, title: "Extract \(entry.name)", directory: guestPath)
+        model.runInNewTab(command, title: "Extract \(entry.name)", directory: guestPath, in: scene)
     }
 }
 
