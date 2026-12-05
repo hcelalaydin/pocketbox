@@ -74,7 +74,7 @@ struct TerminalScreen: View {
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             if scene.isWide {
-                if !model.ports.ports.isEmpty {
+                if Distribution.previewsLocalServersInApp, !model.ports.ports.isEmpty {
                     Menu {
                         ForEach(model.ports.ports) { port in
                             Button("localhost:\(port.port)" + (port.hint.map { " (\($0))" } ?? "")) {

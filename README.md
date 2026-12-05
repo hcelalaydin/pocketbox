@@ -15,7 +15,8 @@ Pocketbox is a SwiftUI app on top of the [ios-linuxkit](https://github.com/rcarm
 - **Dashboard**: status, servers, memory and storage, process list with stop/kill, background mode, snapshots, system console.
 - **Network like a computer**: `ssh`, `curl`, `ping`, `nmap -sT`, servers reachable from your Wi-Fi. `pocketbox-lan-scan` maps the local network in seconds (ping sweep, TCP probes, names), `pocketbox-discover` lists Bonjour devices, `pocketbox-net` shows IP, gateway and DNS. Claude Code is told about all of this through `/etc/claude-code/CLAUDE.md`.
 - **iPad**: multiple windows, split panes (⌘D), a live preview of your dev server next to the terminal, menu bar commands and shortcuts, sidebar.
-- **In-app browser**: links and sign-in pages open in a Safari sheet inside the app (or in Safari, your choice).
+- **In-app browser**: links and sign-in pages open in a Safari sheet inside the app (or in Safari, your choice). In the App Store build, your own dev servers always open in Safari.
+- **App Store ready**: privacy manifest, honest review notes, consent before Linux programs scan the network. See [docs/review/APP_STORE_AUDIT.md](docs/review/APP_STORE_AUDIT.md).
 - **Background**: optional Session Journal (low-accuracy location keeps Linux alive while you use Safari; it records where sessions ran, on device only), and on iOS 26 "Keep Running in Background" for a busy tab.
 - **Snapshots**: export the whole Linux system as `.tar.gz` (also visible in Files), import, restore on next launch.
 - **Environment and secrets**: variables for every new tab; secret values live in the Keychain.

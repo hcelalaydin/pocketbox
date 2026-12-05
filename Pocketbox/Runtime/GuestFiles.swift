@@ -241,7 +241,7 @@ nonisolated enum GuestFiles {
     #!/bin/sh
     # pocketbox-discover [SECONDS]: lists devices that announce themselves with
     # Bonjour/mDNS (printers, TVs, speakers, computers, NAS, smart home...).
-    PB_TIMEOUT=$(( ${1:-4} + 20 )) pocketbox-request discover "${1:-4}"
+    PB_TIMEOUT=$(( ${1:-4} + 90 )) pocketbox-request discover "${1:-4}"
 
     """#
 
@@ -252,8 +252,8 @@ nonisolated enum GuestFiles {
     # -p also checks ~30 common ports on each device found.
     case "$1" in
         -h|--help) sed -n '2,4p' "$0" | sed 's/^# //'; exit 0 ;;
-        -p|--ports) PB_TIMEOUT=180 exec pocketbox-request scan ports ;;
-        *) PB_TIMEOUT=120 exec pocketbox-request scan ;;
+        -p|--ports) PB_TIMEOUT=240 exec pocketbox-request scan ports ;;
+        *) PB_TIMEOUT=180 exec pocketbox-request scan ;;
     esac
 
     """#
@@ -308,11 +308,13 @@ nonisolated enum GuestFiles {
     - To find devices on the Wi-Fi network use `pocketbox-lan-scan` (add `-p` to also list open
       common ports). It does a fast native ping sweep, TCP probes, reverse DNS and Bonjour names.
     - `pocketbox-discover` lists Bonjour/mDNS services (printers, TVs, NAS, smart home, computers).
+    - Both ask the user on screen first ("Allow" / "Don't Allow"). Tell the user to look at the app
+      before running them; "Not allowed" in the output means the user declined, so do not retry.
     - Multicast (mDNS, SSDP) from Linux tools is not available; use `pocketbox-discover` instead.
 
     ## Showing things to the user
     - Dev servers: bind to 127.0.0.1 (or 0.0.0.0 to reach them from other devices). The app detects
-      listening ports and offers to open them; you can also run `open http://localhost:PORT`.
+      listening ports and offers to open them in Safari; you can also run `open http://localhost:PORT`.
     - `open <url>` opens a page for the user. `pocketbox-notify "Title" "Body"` posts a notification.
     - `pbcopy` / `pbpaste` use the iOS clipboard.
 

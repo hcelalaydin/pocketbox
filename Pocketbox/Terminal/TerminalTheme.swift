@@ -106,10 +106,12 @@ final class AppearanceSettings {
     }
     var hapticKeys: Bool { didSet { defaults.set(hapticKeys, forKey: "terminal.hapticKeys") } }
     var optionAsMeta: Bool { didSet { defaults.set(optionAsMeta, forKey: "terminal.optionAsMeta") } }
-    /// Open web links in the in-app browser (and the iPad side preview) instead of Safari.
+    /// Open web links in the in-app browser (and, in personal builds, the iPad side preview) instead of Safari.
     var openLinksInApp: Bool { didSet { defaults.set(openLinksInApp, forKey: "links.inApp") } }
     /// Hide the key bar when a hardware keyboard is connected.
     var hideKeyBarWithKeyboard: Bool { didSet { defaults.set(hideKeyBarWithKeyboard, forKey: "terminal.hideKeyBarWithKeyboard") } }
+    /// Ask before a Linux program scans the local network. Always on in the App Store build.
+    var askBeforeNetworkScan: Bool { didSet { defaults.set(askBeforeNetworkScan, forKey: "network.askBeforeScan") } }
 
     private let defaults = UserDefaults.standard
 
@@ -123,6 +125,9 @@ final class AppearanceSettings {
         optionAsMeta = defaults.object(forKey: "terminal.optionAsMeta") as? Bool ?? true
         openLinksInApp = defaults.object(forKey: "links.inApp") as? Bool ?? true
         hideKeyBarWithKeyboard = defaults.object(forKey: "terminal.hideKeyBarWithKeyboard") as? Bool ?? false
+        askBeforeNetworkScan = Distribution.allowsSkippingScanConsent
+            ? defaults.object(forKey: "network.askBeforeScan") as? Bool ?? true
+            : true
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
     }
 

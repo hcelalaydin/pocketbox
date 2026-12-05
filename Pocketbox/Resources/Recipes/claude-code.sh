@@ -5,6 +5,9 @@
 # icon: sparkles
 # size: about 100 MB download
 # network: yes
+# data: Claude Code is made by Anthropic, not by Pocketbox. When you use it, it sends your prompts
+# data: and the files and command output it reads to Anthropic, under your own account and
+# data: Anthropic's terms. Pocketbox does not see or store any of it.
 # order: 10
 # runs: apk add bash curl git ripgrep less
 # runs: download the repository key and check its SHA-256

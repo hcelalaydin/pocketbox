@@ -6,6 +6,11 @@ Working name "Pocketbox" (check availability before submission). Never use "Clau
 - **Subtitle:** Code, run and preview on device
 - **Category:** Developer Tools
 - **Keywords:** linux,terminal,shell,alpine,developer,code,node,python,git,ssh,ai,cli,localhost,server
+- **Age rating:** answer "Unrestricted Web Access: Yes"; expect the highest rating (iSH is 17+).
+- **Privacy policy URL:** host PRIVACY.md (for example GitHub Pages) and set it here and in `PBPrivacyPolicyURL`.
+- **Support URL:** the public repository's Issues page.
+- **Export compliance:** uses standard encryption algorithms (OpenSSL in the bundled Linux system). French declaration, or leave France out at first.
+- **App Privacy:** Data Not Collected.
 
 ## Description
 
@@ -27,6 +32,8 @@ AI coding tools are installed from their vendors' official packages and need you
 2. Terminal with a recipe progress card and the key bar
 3. Recipe detail: "What it does" and the full script
 4. Files tab with the project tree and share sheet
-5. Safari showing a Vite app served from Pocketbox (Split View on iPad)
+5. Safari showing a Vite app served from Pocketbox (Pocketbox and Safari side by side on iPad)
 6. Command palette
 7. Session Journal map
+
+Screenshots show Pocketbox's own UI only: no third-party logos, and no wording that suggests a partnership (5.2.1).

@@ -90,4 +90,13 @@ Goal: use the network from Linux the way you would on a computer (for example, a
 - Multiple windows on iPad (`UIApplicationSupportsMultipleScenes`). Linux and the tabs are shared; each window has its own `SceneState` (section, selected tab, split pane, preview, browser). "Open in New Window" on a tab uses a value-based `WindowGroup(for: UUID.self)`.
 - A terminal view can only be in one window. If another window takes it, the first shows "Open in another window, tap to show it here", and takes it back when it becomes active.
 - Split pane (⌘D) and a live preview pane for local dev servers (WKWebView, `NSAllowsLocalNetworking`) on regular-width layouts. Menu bar commands for all shortcuts.
-- Links open in an `SFSafariViewController` sheet by default (user's request). It uses Safari's engine, so OAuth sign-ins (Claude, Google, GitHub) work, unlike a plain web view. Settings > Links switches back to the Safari app. App Review has rejected in-app previews of generated apps before (see RISK_REGISTER), so an App Store build should default this to off.
+- Links open in an `SFSafariViewController` sheet by default (user's request). It uses Safari's engine, so OAuth sign-ins (Claude, Google, GitHub) work, unlike a plain web view. Settings > Links switches back to the Safari app. The App Store build never shows the user's own servers in the app (D16).
+
+## D16. App Store build vs personal build
+
+Audit against the October 2026 guidelines: docs/review/APP_STORE_AUDIT.md.
+- The Release configuration defines `APP_STORE` (`Pocketbox/Support/Distribution.swift`). In it, pages from the user's own servers (localhost, LAN) always open in the Safari app, and there is no preview pane. That is the change Apple asked of AI app builders in 2026 (2.5.2). Debug builds installed from Xcode keep the preview pane and the in-app sheet.
+- The difference is compile-time only. 2.5.19 (October 2026) forbids hidden features, so there is no remote or secret switch.
+- Linux programs that read the local network (`scan`, `discover` bridge requests) need an Allow each time (4.7.3). Personal builds can turn the question off.
+- Recipes may carry `# data:` lines. The app shows them as "Your data" and asks before the first run (5.1.2(i), third-party AI).
+- `PrivacyInfo.xcprivacy` declares the required-reason APIs used by the app and the runtime (stat family, statvfs, `kern.boottime`, UserDefaults). `ITSAppUsesNonExemptEncryption` is true because the bundled Alpine system includes OpenSSL.

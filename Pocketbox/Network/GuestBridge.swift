@@ -20,6 +20,9 @@ final class GuestBridge {
     @ObservationIgnored var onOpenURL: ((URL) -> Void)?
     @ObservationIgnored var onNotify: ((String, String) -> Void)?
     @ObservationIgnored var onNetworkChange: (() -> Void)?
+    /// Asks the user before a Linux program reads the local network (App Review 4.7.3).
+    /// Returns true when the user allows it.
+    @ObservationIgnored var askConsent: ((_ title: String, _ message: String) async -> Bool)?
     @ObservationIgnored let discovery: DeviceDiscovery
 
     @ObservationIgnored private var source: DispatchSourceFileSystemObject?
@@ -122,6 +125,9 @@ final class GuestBridge {
             onNotify?(args.count > 1 ? args[1] : "Pocketbox", args.count > 2 ? args[2] : "")
             return "ok\n"
         case "discover":
+            guard await consent("Allow a Linux program to list devices on your network?",
+                                "It will see the names and addresses of devices that announce themselves with Bonjour, such as printers, TVs and computers.")
+            else { return Self.denied }
             let seconds = Double(args.count > 1 ? args[1] : "") ?? 4
             let devices = await discovery.scan(seconds: seconds)
             return DeviceDiscovery.table(devices)
@@ -130,12 +136,23 @@ final class GuestBridge {
             try? await Task.sleep(for: .milliseconds(300))
             return network.summary
         case "scan":
+            let subnet = network.primary?.subnet ?? "your Wi-Fi network"
+            guard await consent("Allow a Linux program to scan your network?",
+                                "It will see which devices answer on \(subnet)" + (args.dropFirst().contains("ports") ? ", and their open ports." : "."))
+            else { return Self.denied }
             return await scanText(probePorts: args.dropFirst().contains("ports"))
         case "ping":
             return "pong\n"
         default:
             return "error: unknown request \(command)\n"
         }
+    }
+
+    private static let denied = "Not allowed: you chose Don't Allow in Pocketbox. Run the command again to be asked again.\n"
+
+    private func consent(_ title: String, _ message: String) async -> Bool {
+        guard let askConsent else { return true }
+        return await askConsent(title, message)
     }
 
     /// Native LAN sweep plus Bonjour names; also used by the Dashboard.

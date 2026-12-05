@@ -23,6 +23,8 @@ nonisolated struct Recipe: Identifiable, Hashable, Sendable {
     var size: String
     var needsNetwork: Bool
     var runs: [String]
+    /// What the installed tool sends to a third-party service (shown and confirmed before the first run).
+    var dataNotice: String = ""
     var order: Int
     var script: String
     /// True when the user edited the bundled version (or created it).
@@ -51,6 +53,7 @@ nonisolated struct Recipe: Identifiable, Hashable, Sendable {
             case "size": recipe.size = value
             case "network": recipe.needsNetwork = ["yes", "true", "1"].contains(value.lowercased())
             case "runs": recipe.runs.append(value)
+            case "data": recipe.dataNotice = recipe.dataNotice.isEmpty ? value : recipe.dataNotice + " " + value
             case "order": recipe.order = Int(value) ?? recipe.order
             default: break
             }

@@ -100,6 +100,11 @@ struct RecipeDetailView: View {
                     }
                 }
             }
+            if !recipe.dataNotice.isEmpty {
+                Section("Your data") {
+                    Label { Text(recipe.dataNotice).font(.callout) } icon: { Image(systemName: "hand.raised") }
+                }
+            }
             if !recipe.runs.isEmpty {
                 Section("What it does") {
                     ForEach(recipe.runs, id: \.self) { line in

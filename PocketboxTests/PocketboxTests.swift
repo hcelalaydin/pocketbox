@@ -70,6 +70,8 @@ final class RecipeManifestTests: XCTestCase {
         # network: yes
         # runs: apk add bash
         # runs: apk add claude-code
+        # data: Sends prompts to the vendor.
+        # data: Under your account.
         # order: 10
         # ---
         # name: ignored after the separator
@@ -81,6 +83,7 @@ final class RecipeManifestTests: XCTestCase {
         XCTAssertEqual(recipe.category, "AI coding")
         XCTAssertTrue(recipe.needsNetwork)
         XCTAssertEqual(recipe.runs, ["apk add bash", "apk add claude-code"])
+        XCTAssertEqual(recipe.dataNotice, "Sends prompts to the vendor. Under your account.")
         XCTAssertEqual(recipe.order, 10)
     }
 
@@ -88,6 +91,7 @@ final class RecipeManifestTests: XCTestCase {
         let recipe = Recipe.parse(id: "plain", script: "echo hi\n")
         XCTAssertEqual(recipe.name, "plain")
         XCTAssertFalse(recipe.needsNetwork)
+        XCTAssertTrue(recipe.dataNotice.isEmpty)
     }
 
     func testMakeID() {

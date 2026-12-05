@@ -24,6 +24,8 @@ xcodegen generate
    - If the bundle id `dev.pocketbox.app` is taken, change it to something unique, for example `com.yourname.pocketbox`.
 4. Select your device as the run destination and press Run. The first time, trust the developer on the device: Settings > General > VPN & Device Management.
 
+Run uses the Debug configuration: your personal build, with the iPad preview pane, the in-app sheet for your own servers and the option to stop asking before network scans. Archive uses Release, the App Store build (see docs/review/APP_STORE_AUDIT.md).
+
 ### More memory (recommended for Claude Code, needs a paid developer account)
 
 Claude Code asks for 4 GB+ of RAM. iOS gives apps less by default. With a paid account:
@@ -36,9 +38,9 @@ The Dashboard shows memory used and memory left, so you can see the difference.
 ## Before sharing a build with anyone (GPL)
 
 1. Publish the full source (this repository, including the submodule reference).
-2. Add `PBSourceCodeURL` with the repository URL to the `info.properties` in `project.yml`; it appears in Settings > Licenses.
+2. Fill in `PBSourceCodeURL` (repository URL) and `PBPrivacyPolicyURL` in the `info.properties` in `project.yml`; they appear in Settings > Licenses and Settings > Privacy.
 3. Replace the working name "Pocketbox" and the bundle id if you want your own brand. Do not use "Claude", "Anthropic" or other trademarks in the name, icon or subtitle.
 
 ## TestFlight / App Store (later)
 
-Needs the paid Apple Developer Program. See `docs/review/` for the review notes, privacy text and risk register.
+Needs the paid Apple Developer Program. Start with the checklist at the end of `docs/review/APP_STORE_AUDIT.md`; `docs/review/` also has the review notes, privacy text, metadata and risk register.

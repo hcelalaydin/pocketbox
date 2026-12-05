@@ -20,6 +20,15 @@ struct RootView: View {
                 .ignoresSafeArea()
                 .presentationSizing(.page)
         }
+        .alert(model.consentRequest?.title ?? "",
+               isPresented: Binding(get: { model.consentRequest != nil && model.isActive(scene) },
+                                    set: { _ in }),
+               presenting: model.consentRequest) { request in
+            Button(request.allowTitle) { request.reply(true) }
+            Button(request.denyTitle, role: .cancel) { request.reply(false) }
+        } message: { request in
+            Text(request.message)
+        }
         .alert("Linux stopped unexpectedly last time",
                isPresented: Binding(get: { model.environment.lastCrashMessage != nil },
                                     set: { if !$0 { model.environment.lastCrashMessage = nil } })) {

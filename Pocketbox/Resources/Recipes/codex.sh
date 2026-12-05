@@ -5,6 +5,9 @@
 # icon: brain
 # size: about 150 MB download
 # network: yes
+# data: Codex CLI is made by OpenAI, not by Pocketbox. When you use it, it sends your prompts
+# data: and the files and command output it reads to OpenAI, under your own account and
+# data: OpenAI's terms. Pocketbox does not see or store any of it.
 # order: 20
 # runs: apk add bash git ripgrep nodejs npm
 # runs: npm install -g @openai/codex

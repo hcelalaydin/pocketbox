@@ -36,7 +36,9 @@ struct SettingsView: View {
                 } header: {
                     Text("Links")
                 } footer: {
-                    Text("Links and sign-in pages open in a Safari sheet inside the app. On iPad, local dev servers open in a live preview next to the terminal. Turn off to always use the Safari app.")
+                    Text(Distribution.previewsLocalServersInApp
+                         ? "Links and sign-in pages open in a Safari sheet inside the app. On iPad, local dev servers open in a live preview next to the terminal. Turn off to always use the Safari app."
+                         : "Links and sign-in pages open in a Safari sheet inside the app. Your own dev servers always open in the Safari app; on iPad, put Safari next to Pocketbox to see changes live. Turn off to use the Safari app for every link.")
                 }
 
                 Section {
@@ -44,10 +46,13 @@ struct SettingsView: View {
                     Button { model.open(URL(string: UIApplication.openSettingsURLString)!, forceSafari: true) } label: {
                         Label("Local Network permission", systemImage: "lock.open")
                     }
+                    if Distribution.allowsSkippingScanConsent {
+                        Toggle("Ask before Linux scans the network", isOn: $appearance.askBeforeNetworkScan)
+                    }
                 } header: {
                     Text("Network")
                 } footer: {
-                    Text("Linux uses this device's network directly: SSH, ping, nmap -sT, and servers other devices can reach. iOS asks once for Local Network access; if scans find nothing, check it in Settings.")
+                    Text("Linux uses this device's network directly: SSH, ping, nmap -sT, and servers other devices can reach. iOS asks once for Local Network access; if scans find nothing, check it in Settings. When a Linux program asks to scan the network, Pocketbox asks you first.")
                 }
 
                 Section {
@@ -236,7 +241,7 @@ struct LicensesView: View {
             Section("Included software") {
                 credit("ios-linuxkit and iSH", "GPLv3 with the iSH App Store exception (LICENSE.IOS). AArch64 Linux runtime, Asbestos interpreter, fakefs.")
                 credit("SwiftTerm", "MIT License. Terminal emulator by Miguel de Icaza.")
-                credit("Alpine Linux", "The bundled minirootfs. Packages keep their own licenses.")
+                credit("Alpine Linux", "The bundled minirootfs (3.24). Packages keep their own licenses; their source is at gitlab.alpinelinux.org/alpine/aports.")
                 credit("JetBrains Mono, Nerd Fonts", "SIL Open Font License 1.1.")
                 credit("libarchive", "BSD 2-Clause License.")
                 credit("SQLite", "Public domain.")
@@ -264,8 +269,14 @@ struct PrivacyView: View {
                 Text("Pocketbox collects no data. There is no analytics, no tracking and no account.")
                 Text("Your terminal input and output, files and projects never leave the device unless a program you run sends them (for example git push, or an AI coding tool talking to its own service).")
                 Text("The optional Session Journal stores coarse locations (about 100 m) on this device only. Turn it off and clear it at any time.")
+                Text("AI coding tools you install from Recipes are made by other companies. They send what you ask them, and the files they read, to their own service under your account and their terms. Pocketbox shows this before you install one.")
+                Text("Network scans run only when you ask. When a Linux program asks for one, Pocketbox asks you first. Results stay on the device.")
                 Text("Secrets you add in Environment are kept in the iOS Keychain on this device.")
                 Text("Crash diagnostics, if you share them, come from Apple's own reporting.")
+            }
+            if let policy = Bundle.main.object(forInfoDictionaryKey: "PBPrivacyPolicyURL") as? String,
+               !policy.isEmpty, let url = URL(string: policy) {
+                Section { Link("Privacy Policy", destination: url) }
             }
         }
         .navigationTitle("Privacy")

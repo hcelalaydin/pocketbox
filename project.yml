@@ -73,10 +73,12 @@ targets:
       path: Pocketbox/Support/Info.plist
       properties:
         CFBundleDisplayName: Pocketbox
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "0.2.0"
         CFBundleVersion: "1"
         LSRequiresIPhoneOS: true
-        ITSAppUsesNonExemptEncryption: false
+        # The bundled Alpine system contains OpenSSL (apk, ssh, curl), i.e. standard encryption
+        # outside the OS. Answer the export questions in App Store Connect; see docs/review/APP_STORE_AUDIT.md.
+        ITSAppUsesNonExemptEncryption: true
         UILaunchScreen:
           UIColorName: LaunchBackground
         UIApplicationSceneManifest:
@@ -100,7 +102,6 @@ targets:
         BGTaskSchedulerPermittedIdentifiers:
           - $(PRODUCT_BUNDLE_IDENTIFIER).continued.*
         NSLocationWhenInUseUsageDescription: "Pocketbox uses your location only for the optional Session Journal, which records where your terminal sessions and dev servers ran. While the journal is on, iOS lets your sessions keep running in the background. Locations never leave this device."
-        NSLocationAlwaysAndWhenInUseUsageDescription: "Pocketbox uses your location only for the optional Session Journal, which records where your terminal sessions and dev servers ran. Locations never leave this device."
         NSLocalNetworkUsageDescription: "Pocketbox lets the Linux tools you run reach devices on your network (ssh, ping, network scans) and lets your computer reach servers you start here."
         NSBonjourServices:
           - _http._tcp
@@ -140,9 +141,11 @@ targets:
           - _ftp._tcp
           - _rdp._tcp
           - _pocketbox._tcp
+        # Fill both in before anyone else gets a build (GPL source offer, App Review 5.1.1).
+        PBSourceCodeURL: ""
+        PBPrivacyPolicyURL: ""
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-        NSCameraUsageDescription: "Pocketbox does not use the camera."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pocketbox.app
@@ -166,8 +169,11 @@ targets:
         ROOTFS_URL: dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.2-aarch64.tar.gz
         ROOTFS_SHA256: 9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773
         ROOTFS_ARCH: aarch64
-        # Lets the guest use a full 48-bit address space and more RAM on devices that allow it.
         ENABLE_PREVIEWS: YES
+      configs:
+        # The App Store build: see Pocketbox/Support/Distribution.swift.
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_STORE"
 
   PocketboxTests:
     type: bundle.unit-test

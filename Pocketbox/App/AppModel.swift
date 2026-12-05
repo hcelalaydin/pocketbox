@@ -23,6 +23,17 @@ final class AppModel {
     }
 
     var toast: Toast?
+    /// A question from Linux waiting for the user (network scans). Shown in the active window.
+    var consentRequest: ConsentRequest?
+
+    struct ConsentRequest: Identifiable {
+        let id: UUID
+        let title: String
+        let message: String
+        var allowTitle = "Allow"
+        var denyTitle = "Don't Allow"
+        let reply: @MainActor (Bool) -> Void
+    }
     var hasCompletedOnboarding: Bool {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "onboarding.done") }
     }
@@ -57,6 +68,9 @@ final class AppModel {
         bridge.onOpenURL = { [weak self] url in self?.open(url, in: nil, fromProgram: true) }
         bridge.onNotify = { [weak self] title, body in self?.notifier.post(title: title, body: body) }
         bridge.onNetworkChange = { PBRuntime.shared().refreshDNS() }
+        bridge.askConsent = { [weak self] title, message in
+            await self?.askConsent(title: title, message: message) ?? false
+        }
         environment.extraMounts = [GuestBridge.guestPath: GuestBridge.hostDirectory]
         NotificationCenter.default.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hardwareKeyboardConnected = true }
@@ -92,6 +106,9 @@ final class AppModel {
     var allScenes: [SceneState] { scenes.allObjects }
 
     private func target(_ scene: SceneState?) -> SceneState? { scene ?? activeScene ?? allScenes.first }
+
+    /// The window that shows app-wide questions.
+    func isActive(_ scene: SceneState) -> Bool { target(nil) === scene }
 
     /// Marks which sessions are on screen somewhere (for unseen-output dots).
     func updateVisibility() {
@@ -141,6 +158,17 @@ final class AppModel {
     func run(recipe: Recipe, in scene: SceneState? = nil) {
         guard environment.phase.isRunning else {
             showToast("Linux is still starting. Try again in a moment.", symbol: "hourglass")
+            return
+        }
+        // App Review 5.1.2(i): say what the tool will share with its vendor, and get a yes first.
+        let noticeKey = "recipe.dataNotice.accepted.\(recipe.id)"
+        if !recipe.dataNotice.isEmpty, !UserDefaults.standard.bool(forKey: noticeKey) {
+            Task {
+                guard await ask(title: "Before you install \(recipe.name)", message: recipe.dataNotice,
+                                allowTitle: "Continue", denyTitle: "Cancel") else { return }
+                UserDefaults.standard.set(true, forKey: noticeKey)
+                run(recipe: recipe, in: scene)
+            }
             return
         }
         do {
@@ -203,7 +231,11 @@ final class AppModel {
     func open(_ url: URL, in scene: SceneState? = nil, fromProgram: Bool = false, forceSafari: Bool = false) {
         if !forceSafari, appearance.openLinksInApp, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
            let scene = target(scene) {
-            if Self.isLocal(url), scene.isWide, scene.tab == .terminal {
+            if !Self.isLocal(url) {
+                scene.browserURL = url
+            } else if !Distribution.previewsLocalServersInApp {
+                UIApplication.shared.open(url)
+            } else if scene.isWide, scene.tab == .terminal {
                 scene.previewURL = url
             } else {
                 scene.browserURL = url
@@ -213,6 +245,29 @@ final class AppModel {
         }
         if fromProgram && UIApplication.shared.applicationState != .active {
             notifier.post(title: "A program wants to open a page", body: url.host() ?? url.absoluteString)
+        }
+    }
+
+    /// Asks the user in the active window. One question at a time; later ones wait their turn.
+    func askConsent(title: String, message: String) async -> Bool {
+        guard appearance.askBeforeNetworkScan else { return true }
+        return await ask(title: title, message: message)
+    }
+
+    func ask(title: String, message: String, allowTitle: String = "Allow", denyTitle: String = "Don't Allow") async -> Bool {
+        while consentRequest != nil { try? await Task.sleep(for: .milliseconds(250)) }
+        if UIApplication.shared.applicationState != .active {
+            notifier.post(title: "Linux is waiting for you", body: title)
+        }
+        let id = UUID()
+        return await withCheckedContinuation { continuation in
+            consentRequest = ConsentRequest(id: id, title: title, message: message,
+                                            allowTitle: allowTitle, denyTitle: denyTitle) { [weak self] allowed in
+                // Answer once, even if the alert reports its dismissal as well.
+                guard let self, self.consentRequest?.id == id else { return }
+                self.consentRequest = nil
+                continuation.resume(returning: allowed)
+            }
         }
     }
 

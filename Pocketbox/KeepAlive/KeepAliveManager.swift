@@ -54,7 +54,8 @@ final class KeepAliveManager: NSObject {
     init(journal: SessionJournal) {
         self.journal = journal
         journalEnabled = UserDefaults.standard.bool(forKey: "keepalive.journal")
-        autoStop = AutoStop(rawValue: UserDefaults.standard.integer(forKey: "keepalive.autostop")) ?? .fourHours
+        // integer(forKey:) would read a missing value as 0, which is .never.
+        autoStop = (UserDefaults.standard.object(forKey: "keepalive.autostop") as? Int).flatMap(AutoStop.init) ?? .fourHours
         authorization = manager.authorizationStatus
         super.init()
         manager.delegate = self

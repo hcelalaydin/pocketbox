@@ -7,6 +7,8 @@
 - App/Linux bridge in `/run/pocketbox` that works without a terminal (open, notify, scan, discover).
 - iPad: multiple windows, split panes, live dev-server preview pane, menu bar commands, optional key bar hiding with a hardware keyboard.
 - In-app browser (Safari sheet) for links and sign-ins; links from programs open directly.
+- App Store readiness (audit against the October 2026 guidelines): privacy manifest; App Store build opens your own servers in Safari and has no preview pane; Linux programs must ask before scanning the network; AI tool recipes explain what they send and ask before installing; correct encryption declaration; no unused camera purpose string; review notes rewritten.
+- Fix: "Stop background running" defaulted to Never instead of 4 hours.
 
 ## 0.1.0
 
