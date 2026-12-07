@@ -184,12 +184,11 @@ targets:
     type: bundle.unit-test
     platform: iOS
     deploymentTarget: "18.2"
+    # Hosted by the app so tests can `@testable import Pocketbox` and reach any internal type.
+    dependencies:
+      - target: Pocketbox
     sources:
       - path: PocketboxTests
-      - path: Pocketbox/Recipes/RecipeManifest.swift
-      - path: Pocketbox/Support/Formatting.swift
-      - path: Pocketbox/Terminal/ShellState.swift
-      - path: Pocketbox/Network/BridgeFiles.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

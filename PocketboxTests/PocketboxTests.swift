@@ -1,4 +1,5 @@
 import XCTest
+@testable import Pocketbox
 
 final class TerminalStreamScannerTests: XCTestCase {
     func testPassesPlainTextThrough() {
