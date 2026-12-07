@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -43,15 +44,16 @@ struct FilesView: View {
     var body: some View {
         NavigationStack(path: $path) {
             FolderView(folder: location.url, guestPath: location.guestRoot.isEmpty ? "/" : location.guestRoot,
-                       readOnly: location.readOnly, isRoot: true) {
+                       readOnly: location.readOnly, isRoot: true, path: $path) {
                 VStack(spacing: 8) {
                     Picker("Location", selection: $location) {
                         ForEach(Location.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     if !helpDismissed && location == .projects {
+                        let device = UIDevice.current.userInterfaceIdiom == .pad ? "On My iPad" : "On My iPhone"
                         HelpCard(title: "Where are my files?",
-                                 text: "Everything in Projects is the ~/projects folder in Linux. It also appears in the Files app under On My iPhone > Pocketbox, so you can open, AirDrop or back up your work from anywhere.") {
+                                 text: "Everything in Projects is the ~/projects folder in Linux. It also appears in the Files app under \(device) > Pocketbox, so you can open, AirDrop or back up your work from anywhere.") {
                             helpDismissed = true
                         }
                     }
@@ -63,7 +65,7 @@ struct FilesView: View {
             }
             .id(location)
             .navigationDestination(for: FolderRoute.self) { route in
-                FolderView(folder: route.url, guestPath: route.guestPath, readOnly: route.readOnly, isRoot: false) { EmptyView() }
+                FolderView(folder: route.url, guestPath: route.guestPath, readOnly: route.readOnly, isRoot: false, path: $path) { EmptyView() }
             }
         }
         .onAppear(perform: openPendingPath)
@@ -74,7 +76,9 @@ struct FilesView: View {
     private func openPendingPath() {
         guard let guest = scene.filesPath else { return }
         scene.filesPath = nil
-        guard model.environment.hostURL(forGuestPath: guest) != nil else { return }
+        guard let host = model.environment.hostURL(forGuestPath: guest),
+              let fd = try? ContainedFile(host, in: AppPaths.projects).openDirectory() else { return }
+        close(fd)
         location = .projects
         var route = NavigationPath()
         let relative = guest.dropFirst(LinuxEnvironment.projectsMountPoint.count).split(separator: "/")
@@ -138,68 +142,44 @@ struct FolderView<Header: View>: View {
     let guestPath: String
     let readOnly: Bool
     let isRoot: Bool
+    @Binding var path: NavigationPath
     @ViewBuilder let header: Header
 
     @State private var entries: [FileEntry] = []
     @State private var query = ""
-    @State private var showHidden = false
-    @State private var sortByDate = false
+    @AppStorage("files.showHidden") private var showHidden = false
+    @AppStorage("files.sortByDate") private var sortByDate = false
     @State private var importing = false
     @State private var newItem: NewItemKind?
     @State private var newName = ""
     @State private var renaming: FileEntry?
     @State private var deleting: FileEntry?
-    @State private var previewURL: URL?
+    @State private var extracting: FileEntry?
+    @State private var preview: PreparedFile?
     @State private var editing: FileEntry?
     @State private var errorMessage: String?
-    @State private var sharing: URL?
+    @State private var sharing: PreparedFile?
+    @State private var showingShare = false
+    @State private var progress: WorkProgress?
 
-    enum NewItemKind: Identifiable { case folder, file; var id: Int { self == .folder ? 0 : 1 } }
+    private enum NewItemKind { case folder, file }
+    private enum Presentation { case quickLook, share, zip }
+
+    private struct WorkProgress {
+        let title: String
+        var completed = 0
+        var total = 0
+    }
+
+    private var accessRoot: URL { readOnly ? AppPaths.defaultRootData : AppPaths.projects }
 
     var body: some View {
-        List {
-            Section { header }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-            Section {
-                if filtered.isEmpty {
-                    Text(query.isEmpty ? "This folder is empty." : "No matches.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(filtered) { entry in
-                    row(entry)
-                }
-            } footer: {
-                if !readOnly && isRoot {
-                    Text("Tip: drag files here on iPad, or use the + menu to import from Files, iCloud Drive or other apps.")
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle(isRoot ? "Files" : folder.lastPathComponent)
-        .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
-        .searchable(text: $query, prompt: "Filter this folder")
-        .refreshable { reload() }
-        .onAppear(perform: reload)
-        .toolbar { toolbar }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { importItems(urls) }
-        }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard !readOnly else { return false }
-            importItems(urls)
-            return true
-        }
-        .quickLookPreview($previewURL)
-        .sheet(item: $editing) { entry in
-            FileEditorView(url: entry.url, readOnly: readOnly)
-        }
-        .sheet(item: Binding(get: { sharing.map(ShareURL.init) }, set: { sharing = $0?.url })) { item in
-            ShareSheet(items: [item.url])
-        }
-        .alert(newItem == .folder ? "New Folder" : "New File", isPresented: Binding(get: { newItem != nil }, set: { if !$0 { newItem = nil } })) {
+        presentedFolder
+        .alert(newItem == .folder ? "New Folder" : "New File", isPresented: Binding(
+            get: { newItem != nil }, set: { if !$0 { newItem = nil } }
+        ), presenting: newItem) { kind in
             TextField("Name", text: $newName).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Create") { createItem() }
+            Button("Create") { createItem(kind) }
             Button("Cancel", role: .cancel) {}
         }
         .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -212,15 +192,112 @@ struct FolderView<Header: View>: View {
         } message: {
             Text(deleting?.isDirectory == true ? "The folder and everything in it is deleted. This cannot be undone." : "This cannot be undone.")
         }
+        .confirmationDialog("Extract Here?", isPresented: Binding(
+            get: { extracting != nil }, set: { if !$0 { extracting = nil } }
+        ), titleVisibility: .visible, presenting: extracting) { entry in
+            Button("Keep Existing Files") { extract(entry, replacing: false) }
+            Button("Replace Existing Files", role: .destructive) { extract(entry, replacing: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Choose what to do if files with the same names already exist.")
+        }
         .alert("Something went wrong", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(errorMessage ?? "") }
+    }
+
+    private var presentedFolder: some View {
+        folderList
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): importItems(urls)
+            case .failure(let error): errorMessage = error.localizedDescription
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !readOnly, progress == nil, !urls.isEmpty else { return false }
+            importItems(urls)
+            return true
+        }
+        .quickLookPreview(Binding(get: { preview?.url }, set: { if $0 == nil { preview = nil } }))
+        .sheet(item: Binding(get: { newItem == nil ? editing : nil }, set: { editing = $0 }), onDismiss: reload) { entry in
+            FileEditorView(url: entry.url, root: accessRoot, readOnly: readOnly)
+        }
+        .sheet(isPresented: $showingShare, onDismiss: { sharing = nil }) {
+            if let sharing { ShareSheet(items: [sharing.url]) }
+        }
+    }
+
+    private var folderList: some View {
+        let visibleEntries = filtered
+        return List {
+            if isRoot {
+                Section { header }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            }
+            Section {
+                if visibleEntries.isEmpty {
+                    emptyState.listRowBackground(Color.clear)
+                }
+                ForEach(visibleEntries) { row($0) }
+            } footer: {
+                if !readOnly && isRoot {
+                    Text("Tip: drag files here on iPad, or use the + menu to import from Files, iCloud Drive or other apps.")
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .disabled(progress != nil)
+        .overlay {
+            if let progress { progressOverlay(progress) }
+        }
+        .navigationTitle(isRoot ? "Files" : folder.lastPathComponent)
+        .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
+        .searchable(text: $query, prompt: "Filter this folder")
+        .refreshable { reload() }
+        .onAppear(perform: reload)
+        .toolbar { toolbar }
+    }
+
+    private func progressOverlay(_ progress: WorkProgress) -> some View {
+        VStack(spacing: 6) {
+            if progress.total > 1 {
+                let fraction = Double(progress.completed) / Double(progress.total)
+                Text(progress.title)
+                ProgressView(value: fraction).frame(width: 180)
+            } else {
+                ProgressView(progress.title)
+            }
+        }
+        .padding(20)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if !query.isEmpty {
+            ContentUnavailableView.search(text: query)
+        } else {
+            ContentUnavailableView {
+                Label(entries.isEmpty ? "This Folder Is Empty" : "No Visible Files", systemImage: "folder")
+            } actions: {
+                if !readOnly {
+                    Button("New File", action: startNewFile).buttonStyle(.borderedProminent)
+                    Button("Import…") { importing = true }.buttonStyle(.bordered)
+                }
+            }
+        }
     }
 
     private var filtered: [FileEntry] {
         entries.filter { entry in
             (showHidden || !entry.name.hasPrefix(".")) &&
             (query.isEmpty || entry.name.localizedCaseInsensitiveContains(query))
+        }.sorted { a, b in
+            if a.isDirectory != b.isDirectory { return a.isDirectory }
+            if sortByDate, a.modified != b.modified { return (a.modified ?? .distantPast) > (b.modified ?? .distantPast) }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
     }
 
@@ -239,14 +316,20 @@ struct FolderView<Header: View>: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
         }
-        Group {
-            if entry.isDirectory {
-                NavigationLink(value: FolderRoute(url: entry.url, guestPath: childGuestPath(entry), readOnly: readOnly)) { content }
-            } else {
-                Button { open(entry) } label: { content }
-                    .foregroundStyle(.primary)
+        Button { open(entry) } label: {
+            HStack {
+                content
+                Spacer()
+                if entry.isDirectory {
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
             }
+            .contentShape(Rectangle())
         }
+        .foregroundStyle(.primary)
         .contextMenu { menu(for: entry) }
         .swipeActions(edge: .trailing) {
             if !readOnly {
@@ -262,18 +345,26 @@ struct FolderView<Header: View>: View {
     @ViewBuilder
     private func menu(for entry: FileEntry) -> some View {
         Button { share(entry) } label: { Label(entry.isDirectory ? "Share as Zip" : "Share", systemImage: "square.and.arrow.up") }
-        Button { UIPasteboard.general.string = childGuestPath(entry) } label: { Label("Copy Linux Path", systemImage: "doc.on.doc") }
+        Button {
+            if checked(entry.url) != nil { UIPasteboard.general.string = childGuestPath(entry) }
+        } label: { Label("Copy Linux Path", systemImage: "doc.on.doc") }
         if entry.isDirectory {
-            Button { model.newTab(directory: childGuestPath(entry), in: scene) } label: { Label("Open Terminal Here", systemImage: "apple.terminal") }
-        } else {
-            if entry.isTextLike {
-                Button { editing = entry } label: { Label(readOnly ? "View" : "Edit", systemImage: "pencil") }
+            Button { openTerminal(in: entry.url, guestDirectory: childGuestPath(entry)) } label: {
+                Label("Open Terminal Here", systemImage: "apple.terminal")
             }
-            Button { previewURL = entry.url } label: { Label("Quick Look", systemImage: "eye") }
+        } else {
+            Button {
+                if checked(entry.url) != nil { editing = entry }
+            } label: {
+                Label(readOnly ? "View as Text" : "Edit as Text", systemImage: readOnly ? "doc.text" : "pencil")
+            }
+            Button { prepare(entry.url, for: .quickLook) } label: { Label("Quick Look", systemImage: "eye") }
         }
         if !readOnly {
-            if ["zip", "gz", "tgz", "tar", "xz"].contains(entry.url.pathExtension.lowercased()) {
-                Button { extract(entry) } label: { Label("Extract Here", systemImage: "archivebox") }
+            if !entry.isDirectory && ["zip", "gz", "tgz", "tar", "xz"].contains(entry.url.pathExtension.lowercased()) {
+                Button {
+                    if checked(entry.url) != nil { extracting = entry }
+                } label: { Label("Extract Here", systemImage: "archivebox") }
             }
             Button { newName = entry.name; renaming = entry } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
             Button { duplicate(entry) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
@@ -287,20 +378,23 @@ struct FolderView<Header: View>: View {
         ToolbarItemGroup(placement: .primaryAction) {
             if !readOnly {
                 Menu {
-                    Button { newName = ""; newItem = .file } label: { Label("New File", systemImage: "doc.badge.plus") }
+                    Button(action: startNewFile) { Label("New File", systemImage: "doc.badge.plus") }
                     Button { newName = ""; newItem = .folder } label: { Label("New Folder", systemImage: "folder.badge.plus") }
                     Button { importing = true } label: { Label("Import…", systemImage: "square.and.arrow.down") }
                 } label: { Label("Add", systemImage: "plus") }
+                .disabled(progress != nil)
             }
             Menu {
-                Button { model.newTab(directory: guestPath, in: scene) } label: { Label("Open Terminal Here", systemImage: "apple.terminal") }
+                Button { openTerminal(in: folder, guestDirectory: guestPath) } label: {
+                    Label("Open Terminal Here", systemImage: "apple.terminal")
+                }
                 Toggle(isOn: $showHidden) { Label("Show Hidden Files", systemImage: "eye") }
                 Toggle(isOn: $sortByDate) { Label("Sort by Date", systemImage: "calendar") }
-                    .onChange(of: sortByDate) { _, _ in reload() }
                 if !readOnly {
-                    Button { sharing = zip(folder) } label: { Label("Share Folder as Zip", systemImage: "doc.zipper") }
+                    Button { prepare(folder, for: .zip) } label: { Label("Share Folder as Zip", systemImage: "doc.zipper") }
                 }
             } label: { Label("Options", systemImage: "ellipsis.circle") }
+            .disabled(progress != nil)
         }
     }
 
@@ -312,136 +406,176 @@ struct FolderView<Header: View>: View {
 
     private func reload() {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? []
-        var result = urls.map { url -> FileEntry in
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            return FileEntry(url: url, isDirectory: values?.isDirectory ?? false, isSymlink: values?.isSymbolicLink ?? false,
-                             size: Int64(values?.fileSize ?? 0), modified: values?.contentModificationDate)
+        do {
+            let base = try ContainedFile(folder, in: accessRoot).url
+            entries = try FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: keys).map { url in
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                return FileEntry(url: folder.appending(component: url.lastPathComponent),
+                                 isDirectory: values?.isDirectory ?? false, isSymlink: values?.isSymbolicLink ?? false,
+                                 size: Int64(values?.fileSize ?? 0), modified: values?.contentModificationDate)
+            }
+        } catch {
+            entries = []
+            if (error as? POSIXError)?.code != .ENOENT { errorMessage = error.localizedDescription }
         }
-        result.sort { a, b in
-            if a.isDirectory != b.isDirectory { return a.isDirectory }
-            if sortByDate { return (a.modified ?? .distantPast) > (b.modified ?? .distantPast) }
-            return a.name.localizedStandardCompare(b.name) == .orderedAscending
-        }
-        entries = result
     }
 
     private func open(_ entry: FileEntry) {
-        guard allowsAccess(entry) else { return }
-        if entry.isTextLike { editing = entry } else { previewURL = entry.url }
+        guard let target = checked(entry.url) else { return }
+        if (try? target.url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            path.append(FolderRoute(url: entry.url, guestPath: childGuestPath(entry), readOnly: readOnly))
+        } else if entry.isTextLike {
+            editing = entry
+        } else {
+            prepare(entry.url, for: .quickLook)
+        }
     }
 
-    /// Links in Projects may come from Linux and point at other app data; only
-    /// follow those that stay inside Projects.
-    private func allowsAccess(_ entry: FileEntry) -> Bool {
-        guard entry.isSymlink, !readOnly else { return true }
-        if AppPaths.isInside(entry.url, root: AppPaths.projects) { return true }
-        model.showToast("This link points outside Projects, so Pocketbox does not open it.", symbol: "lock")
-        return false
+    private func checked(_ url: URL) -> ContainedFile? {
+        do { return try ContainedFile(url, in: accessRoot) }
+        catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func openTerminal(in url: URL, guestDirectory: String) {
+        guard let target = checked(url) else { return }
+        do {
+            let fd = try target.openDirectory()
+            close(fd)
+            model.newTab(directory: guestDirectory, in: scene)
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func share(_ entry: FileEntry) {
-        guard allowsAccess(entry) else { return }
-        sharing = entry.isDirectory ? zip(entry.url) : entry.url
+        prepare(entry.url, for: entry.isDirectory ? .zip : .share)
     }
 
-    /// Zips a folder using the system's file coordinator (no extra libraries).
-    private func zip(_ url: URL) -> URL? {
-        var result: URL?
-        var coordinatorError: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: .forUploading, error: &coordinatorError) { zipped in
-            let target = FileManager.default.temporaryDirectory.appending(path: url.lastPathComponent + ".zip")
-            try? FileManager.default.removeItem(at: target)
-            try? FileManager.default.copyItem(at: zipped, to: target)
-            result = target
+    private func prepare(_ source: URL, for presentation: Presentation) {
+        guard progress == nil else { return }
+        let root = accessRoot
+        let zip = presentation == .zip
+        progress = WorkProgress(title: zip ? "Creating ZIP…" : "Preparing file…")
+        Task {
+            defer { progress = nil }
+            do {
+                let file = try await Task.detached(priority: .userInitiated) { try FilesTransfer.prepare(source, in: root, zip: zip) }.value
+                if presentation == .quickLook { preview = file }
+                else {
+                    sharing = file
+                    showingShare = true
+                }
+            } catch { errorMessage = error.localizedDescription }
         }
-        if let coordinatorError { errorMessage = coordinatorError.localizedDescription }
-        return result
     }
 
     private func importItems(_ urls: [URL]) {
-        var failures: [String] = []
-        for url in urls {
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            let target = uniqueURL(folder.appending(path: url.lastPathComponent))
-            do { try FileManager.default.copyItem(at: url, to: target) } catch { failures.append(url.lastPathComponent) }
-        }
-        reload()
-        if failures.isEmpty {
-            model.showToast("Imported \(urls.count) item\(urls.count == 1 ? "" : "s")", symbol: "square.and.arrow.down")
-        } else {
-            errorMessage = "Could not import: \(failures.joined(separator: ", "))"
-        }
-    }
-
-    private func uniqueURL(_ url: URL) -> URL {
-        guard FileManager.default.fileExists(atPath: url.path) else { return url }
-        let base = url.deletingPathExtension().lastPathComponent
-        let ext = url.pathExtension
-        for i in 2...999 {
-            let candidate = url.deletingLastPathComponent().appending(path: ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)")
-            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
-        }
-        return url
-    }
-
-    private static func isValidName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
-    }
-
-    private func createItem() {
-        let name = newName.trimmingCharacters(in: .whitespaces)
-        guard Self.isValidName(name) else { errorMessage = "Names cannot be empty or contain /."; return }
-        let target = folder.appending(path: name)
-        do {
-            if newItem == .folder {
-                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-            } else {
-                guard !FileManager.default.fileExists(atPath: target.path) else { errorMessage = "\(name) already exists."; return }
-                try Data().write(to: target)
+        guard !readOnly, progress == nil, !urls.isEmpty, checked(folder) != nil else { return }
+        let destination = folder
+        let root = accessRoot
+        progress = WorkProgress(title: "Importing…", total: urls.count)
+        Task {
+            defer { progress = nil }
+            var failures: [String] = []
+            for url in urls {
+                do {
+                    try await Task.detached(priority: .userInitiated) { try FilesTransfer.importItem(url, into: destination, in: root) }.value
+                } catch {
+                    failures.append("Could not import \(url.lastPathComponent). \(error.localizedDescription)")
+                }
+                progress?.completed += 1
             }
             reload()
+            if failures.isEmpty {
+                model.showToast("Imported \(urls.count) item\(urls.count == 1 ? "" : "s")", symbol: "square.and.arrow.down")
+            } else { errorMessage = failures.joined(separator: "\n") }
+        }
+    }
+
+    private func startNewFile() {
+        newName = ""
+        newItem = .file
+    }
+
+    private func createItem(_ kind: NewItemKind) {
+        let name = newName.trimmingCharacters(in: .whitespaces)
+        guard ContainedFile.isValidName(name) else { errorMessage = "Names cannot be empty or contain /."; return }
+        do {
+            let directory = try ContainedFile(folder, in: accessRoot).openDirectory()
+            defer { close(directory) }
+            if kind == .folder {
+                guard mkdirat(directory, name, 0o777) == 0 else { throw ContainedFile.posixError() }
+            } else {
+                let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
+                guard fd >= 0 else { throw ContainedFile.posixError() }
+                close(fd)
+                editing = FileEntry(url: folder.appending(component: name), isDirectory: false, isSymlink: false,
+                                    size: 0, modified: Date())
+            }
+            reload()
+        } catch let error as POSIXError where error.code == .EEXIST {
+            errorMessage = "\(name) already exists."
         } catch { errorMessage = error.localizedDescription }
     }
 
     private func renameItem() {
         guard let entry = renaming else { return }
         let name = newName.trimmingCharacters(in: .whitespaces)
-        guard Self.isValidName(name) else { errorMessage = "Names cannot be empty or contain /."; return }
+        guard ContainedFile.isValidName(name) else { errorMessage = "Names cannot be empty or contain /."; return }
         do {
-            try FileManager.default.moveItem(at: entry.url, to: entry.url.deletingLastPathComponent().appending(path: name))
+            _ = try ContainedFile(entry.url, in: accessRoot)
+            let directory = try ContainedFile(folder, in: accessRoot).openDirectory()
+            defer { close(directory) }
+            guard renameatx_np(directory, entry.name, directory, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw ContainedFile.posixError()
+            }
             reload()
         } catch { errorMessage = error.localizedDescription }
     }
 
     private func duplicate(_ entry: FileEntry) {
-        do {
-            try FileManager.default.copyItem(at: entry.url, to: uniqueURL(entry.url))
-            reload()
-        } catch { errorMessage = error.localizedDescription }
+        guard progress == nil else { return }
+        let source = entry.url
+        let root = accessRoot
+        progress = WorkProgress(title: "Duplicating…")
+        Task {
+            defer { progress = nil }
+            do {
+                try await Task.detached(priority: .userInitiated) { try FilesTransfer.duplicate(source, in: root) }.value
+                reload()
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     private func deleteItem() {
         guard let entry = deleting else { return }
         do {
-            try FileManager.default.removeItem(at: entry.url)
+            _ = try ContainedFile(entry.url, in: accessRoot)
+            let parent = try ContainedFile(folder, in: accessRoot)
+            let directory = try parent.openDirectory()
+            defer { close(directory) }
+            if entry.isDirectory {
+                try FileManager.default.removeItem(at: parent.url.appending(component: entry.name))
+            } else {
+                guard unlinkat(directory, entry.name, 0) == 0 else { throw ContainedFile.posixError() }
+            }
             reload()
         } catch { errorMessage = error.localizedDescription }
     }
 
-    private func extract(_ entry: FileEntry) {
-        let name = Formatting.shellQuote(entry.name)
-        let command: String
-        switch entry.url.pathExtension.lowercased() {
-        case "zip": command = "unzip -o \(name)"
-        default: command = "tar -xf \(name)"
+    private func extract(_ entry: FileEntry, replacing: Bool) {
+        guard checked(folder) != nil, let archive = checked(entry.url) else { return }
+        do {
+            let directory = try archive.openParentDirectory()
+            defer { close(directory) }
+            let fd = try archive.openRegularFile(in: directory)
+            close(fd)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
         }
+        let command = ArchiveExtraction.command(for: entry.name, replacing: replacing)
         model.runInNewTab(command, title: "Extract \(entry.name)", directory: guestPath, in: scene)
     }
-}
-
-private struct ShareURL: Identifiable {
-    let url: URL
-    var id: URL { url }
 }

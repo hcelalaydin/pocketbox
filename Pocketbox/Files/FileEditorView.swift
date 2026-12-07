@@ -2,28 +2,58 @@ import SwiftUI
 import UIKit
 
 /// A plain-text editor for code and config files, with monospaced text and
-/// no autocorrection. Saves atomically; warns before discarding changes.
+/// no autocorrection. Saves atomically and warns before discarding changes.
 struct FileEditorView: View {
     let url: URL
+    let root: URL
     let readOnly: Bool
+    @Environment(AppModel.self) private var model
+    @Environment(SceneState.self) private var scene
     @Environment(\.dismiss) private var dismiss
-    @State private var text = ""
-    @State private var original = ""
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var contents = Data()
+    @State private var snapshot: EditorFile.Snapshot?
+    @State private var loading = false
+    @State private var saving = false
     @State private var loadError: String?
-    @State private var saveError: String?
+    @State private var errorMessage: String?
     @State private var confirmDiscard = false
-    @State private var fontSize: CGFloat = 13
+    @State private var closeOnOverwrite: Bool?
+    @State private var saved: UUID?
+    @State private var fontSizeOverride: CGFloat?
+    @State private var preparingShare = false
+    @State private var sharing: PreparedFile?
+    @State private var showingShare = false
 
-    private var dirty: Bool { text != original }
+    private var dirty: Bool { snapshot?.hasEdits(contents) ?? false }
+    private var fontSize: CGFloat { fontSizeOverride ?? CGFloat(model.appearance.fontSize) }
+    private var file: EditorFile { EditorFile(url: url, root: root) }
 
     var body: some View {
         NavigationStack {
             Group {
                 if let loadError {
                     ContentUnavailableView("Cannot open this file", systemImage: "doc.questionmark", description: Text(loadError))
+                } else if snapshot == nil {
+                    ProgressView("Opening file…")
                 } else {
-                    CodeTextView(text: $text, editable: !readOnly, fontSize: fontSize)
-                        .ignoresSafeArea(.container, edges: .bottom)
+                    CodeTextView(contents: $contents, editable: !readOnly, font: model.appearance.font.font(size: fontSize))
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if let saved {
+                    Text("Saved")
+                        .font(.caption.weight(.semibold))
+                        .padding(8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(8)
+                        .allowsHitTesting(false)
+                        .task(id: saved) {
+                            do {
+                                try await Task.sleep(for: .seconds(1.5))
+                                if self.saved == saved { self.saved = nil }
+                            } catch { return }
+                        }
                 }
             }
             .navigationTitle(url.lastPathComponent + (dirty ? " •" : ""))
@@ -31,60 +61,108 @@ struct FileEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(dirty ? "Cancel" : "Done") { dirty ? (confirmDiscard = true) : dismiss() }
+                        .disabled(saving)
                 }
                 if !readOnly {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") { save(close: true) }
-                            .disabled(!dirty)
+                        Button("Save") { save() }
+                            .disabled(!dirty || saving)
                             .keyboardShortcut("s", modifiers: .command)
                     }
                 }
                 ToolbarItemGroup(placement: .secondaryAction) {
-                    Button { fontSize = min(24, fontSize + 1) } label: { Label("Bigger Text", systemImage: "textformat.size.larger") }
-                    Button { fontSize = max(9, fontSize - 1) } label: { Label("Smaller Text", systemImage: "textformat.size.smaller") }
-                    ShareLink(item: url)
+                    Button { fontSizeOverride = min(28, fontSize + 1) } label: { Label("Bigger Text", systemImage: "textformat.size.larger") }
+                    Button { fontSizeOverride = max(8, fontSize - 1) } label: { Label("Smaller Text", systemImage: "textformat.size.smaller") }
+                    Button(action: share) { Label("Share", systemImage: "square.and.arrow.up") }
+                        .disabled(preparingShare || snapshot == nil)
                 }
             }
-            .interactiveDismissDisabled(dirty)
+            .interactiveDismissDisabled(dirty || saving)
             .confirmationDialog("Discard your changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("Save") { save(close: true) }
                 Button("Discard Changes", role: .destructive) { dismiss() }
             }
-            .alert("Could not save", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+            .alert("Changed on disk since you opened it", isPresented: Binding(
+                get: { closeOnOverwrite != nil }, set: { if !$0 { closeOnOverwrite = nil } }
+            ), presenting: closeOnOverwrite) { close in
+                Button("Reload") { Task { await reload(discardEdits: true) } }
+                Button("Overwrite", role: .destructive) { save(close: close, overwrite: true) }
+                Button("Cancel", role: .cancel) {}
+            }
+            .alert("Something went wrong", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("OK", role: .cancel) {}
-            } message: { Text(saveError ?? "") }
+            } message: { Text(errorMessage ?? "") }
+            .sheet(isPresented: $showingShare, onDismiss: { sharing = nil }) {
+                if let sharing { ShareSheet(items: [sharing.url]) }
+            }
         }
-        .task { load() }
+        .task { await reload() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await reload() } }
+        }
+        .onChange(of: scene.reclaimToken) { _, _ in Task { await reload() } }
     }
 
-    private func load() {
+    private func reload(discardEdits: Bool = false) async {
+        guard !loading, !saving, discardEdits || !dirty else { return }
+        let file = file
+        let original = snapshot
+        let startingContents = contents
+        loading = true
+        defer { loading = false }
         do {
-            let data = try Data(contentsOf: url)
-            guard data.count < 4 * 1024 * 1024 else { loadError = "The file is larger than 4 MB. Open it from the terminal instead."; return }
-            guard let string = String(data: data, encoding: .utf8) else { loadError = "This file is not UTF-8 text."; return }
-            text = string
-            original = string
+            let latest = try await Task.detached(priority: .userInitiated) { try file.load() }.value
+            guard !Task.isCancelled, !saving, snapshot == original, contents == startingContents else { return }
+            contents = latest.bytes
+            snapshot = latest
+            loadError = nil
         } catch {
-            loadError = error.localizedDescription
+            guard !Task.isCancelled, !saving, snapshot == original, contents == startingContents else { return }
+            if snapshot == nil { loadError = error.localizedDescription }
+            else { errorMessage = "Could not reload the file. \(error.localizedDescription)" }
         }
     }
 
-    private func save(close: Bool) {
-        do {
-            try Data(text.utf8).write(to: url, options: .atomic)
-            original = text
-            if close { dismiss() }
-        } catch {
-            saveError = error.localizedDescription
+    private func save(close: Bool = false, overwrite: Bool = false) {
+        guard !saving, !readOnly, dirty, let snapshot else { return }
+        let bytes = contents
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                self.snapshot = try await file.save(bytes, basedOn: overwrite ? nil : snapshot)
+                if close && !dirty { dismiss() }
+                else { saved = UUID() }
+            } catch EditorFile.Failure.changed {
+                closeOnOverwrite = close
+            } catch {
+                errorMessage = "Could not save the file. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func share() {
+        guard !preparingShare else { return }
+        let source = url
+        let root = root
+        preparingShare = true
+        Task {
+            defer { preparingShare = false }
+            do {
+                sharing = try await Task.detached(priority: .userInitiated) { try FilesTransfer.prepare(source, in: root) }.value
+                showingShare = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }
 
 /// UITextView configured for code (SwiftUI's TextEditor cannot turn off smart quotes reliably).
 struct CodeTextView: UIViewRepresentable {
-    @Binding var text: String
+    @Binding var contents: Data
     let editable: Bool
-    let fontSize: CGFloat
+    let font: UIFont
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -103,16 +181,16 @@ struct CodeTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        if view.text != text { view.text = text }
-        view.isEditable = editable
-        view.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        if !(view.text ?? "").utf8.elementsEqual(contents) { view.text = String(decoding: contents, as: UTF8.self) }
+        if view.isEditable != editable { view.isEditable = editable }
+        if view.font != font { view.font = font }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+    func makeCoordinator() -> Coordinator { Coordinator(contents: $contents) }
 
     final class Coordinator: NSObject, UITextViewDelegate {
-        var text: Binding<String>
-        init(text: Binding<String>) { self.text = text }
-        func textViewDidChange(_ textView: UITextView) { text.wrappedValue = textView.text }
+        let contents: Binding<Data>
+        init(contents: Binding<Data>) { self.contents = contents }
+        func textViewDidChange(_ textView: UITextView) { contents.wrappedValue = Data(textView.text.utf8) }
     }
 }
