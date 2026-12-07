@@ -122,39 +122,52 @@ struct SnippetsEditor: View {
     @State private var editing: SnippetStore.Snippet?
 
     var body: some View {
+        let store = model.snippets
+        let canEdit = store.loadError == nil
         List {
-            ForEach(model.snippets.snippets) { snippet in
+            if let error = store.loadError ?? store.saveError {
+                Label(error, systemImage: "exclamationmark.triangle")
+            }
+            ForEach(store.snippets) { snippet in
                 Button { editing = snippet } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(snippet.title).foregroundStyle(.primary)
                         Text(snippet.command).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
                     }
                 }
+                .disabled(!canEdit)
+                .deleteDisabled(!canEdit)
+                .moveDisabled(!canEdit)
             }
-            .onDelete { model.snippets.remove(at: $0) }
-            .onMove { model.snippets.move(from: $0, to: $1) }
+            .onDelete { store.remove(at: $0) }
+            .onMove { store.move(from: $0, to: $1) }
         }
         .navigationTitle("Snippets")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { editing = SnippetStore.Snippet(title: "", command: "") } label: { Label("Add", systemImage: "plus") }
+                    .disabled(!canEdit)
             }
-            ToolbarItem(placement: .secondaryAction) { EditButton() }
+            ToolbarItem(placement: .secondaryAction) { EditButton().disabled(!canEdit) }
         }
         .sheet(item: $editing) { snippet in
-            SnippetForm(snippet: snippet) { model.snippets.upsert($0) }
+            SnippetForm(snippet: snippet, store: store)
         }
     }
 }
 
 struct SnippetForm: View {
     @State var snippet: SnippetStore.Snippet
-    let onSave: (SnippetStore.Snippet) -> Void
+    let store: SnippetStore
+    @State private var saveError: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
+                if let saveError {
+                    Label(saveError, systemImage: "exclamationmark.triangle")
+                }
                 TextField("Title", text: $snippet.title)
                 TextField("Command", text: $snippet.command, axis: .vertical)
                     .font(.body.monospaced())
@@ -169,9 +182,13 @@ struct SnippetForm: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        if snippet.title.isEmpty { snippet.title = snippet.command }
-                        onSave(snippet)
-                        dismiss()
+                        var updated = snippet
+                        if updated.title.isEmpty { updated.title = updated.command }
+                        if store.upsert(updated) {
+                            dismiss()
+                        } else {
+                            saveError = store.saveError
+                        }
                     }
                     .disabled(snippet.command.trimmingCharacters(in: .whitespaces).isEmpty)
                 }

@@ -133,8 +133,10 @@ struct KeyBar: View {
 
     private func alternateKey(_ key: Key) -> some View {
         keyCap(key.label, alternate: key.alternate)
-            .gesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in press(key.alternate) }
-                .exclusively(before: TapGesture().onEnded { press(key.label) }))
+            .overlay {
+                AlternateKeyTouchTarget(primary: { press(key.label) }, alternate: { press(key.alternate) })
+                    .accessibilityHidden(true)
+            }
             .accessibilityLabel(key.label)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { press(key.label) }
@@ -206,6 +208,45 @@ struct KeyBar: View {
     }
 }
 
+/// Lets the scroll view's pan compete directly with the key's UIKit recognizers.
+private struct AlternateKeyTouchTarget: UIViewRepresentable {
+    let primary: () -> Void
+    let alternate: () -> Void
+
+    func makeUIView(context: Context) -> TouchView {
+        let view = TouchView()
+        let tap = UITapGestureRecognizer(target: view, action: #selector(TouchView.didTap))
+        let hold = KeyLongPress(target: view, action: #selector(TouchView.didHold(_:)))
+        hold.minimumPressDuration = 0.35
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(hold)
+        return view
+    }
+
+    func updateUIView(_ view: TouchView, context: Context) {
+        view.primary = primary
+        view.alternate = alternate
+    }
+
+    final class TouchView: UIView {
+        var primary: (() -> Void)?
+        var alternate: (() -> Void)?
+
+        @objc func didTap() { primary?() }
+
+        @objc func didHold(_ gesture: UILongPressGestureRecognizer) {
+            if gesture.state == .began { alternate?() }
+        }
+    }
+
+    private final class KeyLongPress: UILongPressGestureRecognizer {
+        override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+            super.canPrevent(preventedGestureRecognizer) && !(preventedGestureRecognizer is UIPanGestureRecognizer)
+        }
+    }
+}
+
 /// Quick list of snippets from the key bar.
 struct SnippetPicker: View {
     let session: TerminalSession
@@ -246,15 +287,6 @@ struct SnippetPicker: View {
                 ToolbarItem(placement: .primaryAction) {
                     NavigationLink("Edit") {
                         SnippetsEditor()
-                            .safeAreaInset(edge: .top) {
-                                if let error = model.snippets.saveError {
-                                    Label(error, systemImage: "exclamationmark.triangle")
-                                        .font(.footnote)
-                                        .padding(12)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(.bar)
-                                }
-                            }
                     }
                     .disabled(model.snippets.loadError != nil)
                 }

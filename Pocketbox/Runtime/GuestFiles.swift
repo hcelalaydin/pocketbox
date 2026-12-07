@@ -6,6 +6,7 @@ import Foundation
 nonisolated enum GuestFiles {
     /// Private OSC number used by the guest helpers to talk to the app.
     static let oscCode = 6464
+    private static let osc7HelperPath = "/usr/local/bin/pocketbox-osc7-path"
 
     static func all(hostname: String) -> (files: [String: Data], modes: [String: NSNumber]) {
         var files: [String: Data] = [:]
@@ -17,6 +18,7 @@ nonisolated enum GuestFiles {
         add("/etc/inittab", inittab)
         add("/opt/pocketbox/boot.sh", bootScript, mode: 0o755)
         add("/etc/profile.d/pocketbox.sh", profile)
+        add(osc7HelperPath, osc7PathScript, mode: 0o755)
         add("/etc/gitconfig", gitconfig)
         add("/etc/hostname", hostname + "\n")
         add("/opt/pocketbox/recipes/lib.sh", recipeLib)
@@ -82,24 +84,10 @@ nonisolated enum GuestFiles {
 
     # Prompt: OSC 133 marks let the app know when a command starts and ends,
     # OSC 7 reports the working directory for tab titles and "Open in Files".
-    _pb_osc7_path() {
-        local LC_ALL=C
-        case "$PWD" in
-            *[!a-zA-Z0-9._~/-]*) ;;
-            *) printf '%s' "$PWD"; return ;;
-        esac
-        printf '%s' "$PWD" | LC_ALL=C od -An -v -tu1 | LC_ALL=C awk '{
-            for (i = 1; i <= NF; i++) {
-                byte = $i
-                character = sprintf("%c", byte)
-                if (character == "/" || character ~ /^[a-zA-Z0-9._~-]$/) printf "%s", character
-                else printf "%%%02X", byte
-            }
-        }'
-    }
+    # Non-login subshells inherit PS1 and can call the installed helper.
     _pb_e=$(printf '\033')
     _pb_a=$(printf '\007')
-    PS1="\[${_pb_e}]133;A${_pb_a}${_pb_e}]7;file://pocketbox\$(_pb_osc7_path)${_pb_a}\]\[${_pb_e}[1;32m\]\h\[${_pb_e}[0m\]:\[${_pb_e}[1;34m\]\w\[${_pb_e}[0m\]\\\$ \[${_pb_e}]133;B${_pb_a}\]"
+    PS1="\[${_pb_e}]133;A${_pb_a}${_pb_e}]7;file://pocketbox\$(\#(osc7HelperPath) \"\$PWD\")${_pb_a}\]\[${_pb_e}[1;32m\]\h\[${_pb_e}[0m\]:\[${_pb_e}[1;34m\]\w\[${_pb_e}[0m\]\\\$ \[${_pb_e}]133;B${_pb_a}\]"
     export PS1
 
     if [ -n "$PB_START_DIR" ] && [ -d "$PB_START_DIR" ]; then
@@ -114,6 +102,26 @@ nonisolated enum GuestFiles {
         printf '  Open a URL    open http://localhost:5173\n'
         printf '  Clipboard     pbcopy / pbpaste\n\n'
     fi
+
+    """#
+
+    private static let osc7PathScript = #"""
+    #!/bin/sh
+    # Percent-encode a working directory for an OSC 7 file URL.
+    export LC_ALL=C
+    path=$1
+    case "$path" in
+        *[!a-zA-Z0-9._~/-]*) ;;
+        *) printf '%s' "$path"; exit ;;
+    esac
+    printf '%s' "$path" | /usr/bin/od -An -v -tu1 | /usr/bin/awk '{
+        for (i = 1; i <= NF; i++) {
+            byte = $i
+            character = sprintf("%c", byte)
+            if (character == "/" || character ~ /^[a-zA-Z0-9._~-]$/) printf "%s", character
+            else printf "%%%02X", byte
+        }
+    }'
 
     """#
 

@@ -1,3 +1,5 @@
+import Foundation
+import SwiftTerm
 import XCTest
 @testable import Pocketbox
 
@@ -53,6 +55,96 @@ final class TerminalTests: XCTestCase {
         XCTAssertNil(TerminalDirectory.decodeOSC7("file://pocketbox/root/projects/release#2"))
     }
 
+    func testExportedPromptCallsAnInstalledExecutable() throws {
+        let guest = GuestFiles.all(hostname: "pocketbox")
+        let helper = "/usr/local/bin/pocketbox-osc7-path"
+        let script = String(decoding: try XCTUnwrap(guest.files[helper]), as: UTF8.self)
+        let profile = String(decoding: try XCTUnwrap(guest.files["/etc/profile.d/pocketbox.sh"]), as: UTF8.self)
+
+        XCTAssertEqual(guest.modes[helper]?.intValue, 0o755)
+        XCTAssertTrue(script.hasPrefix("#!/bin/sh\n"))
+        XCTAssertTrue(profile.contains(#"\$(/usr/local/bin/pocketbox-osc7-path \"\$PWD\")"#))
+        XCTAssertTrue(profile.contains("\nexport PS1\n"))
+    }
+
+    @MainActor
+    func testClearScreenPreservesAlternateScreenAndClearsNormalHistory() throws {
+        let session = makeSession()
+        defer { session.close() }
+        let view = session.terminalView
+        let rows = try XCTUnwrap(view.terminalInputStateSnapshot()).dimensions.rows
+        view.feed(text: String(repeating: "scrollback\r\n", count: rows + 2))
+        XCTAssertGreaterThan(try XCTUnwrap(view.terminalContentSnapshot(region: .all)).rows.count, rows)
+
+        view.feed(text: "\u{1b}[?1049h\u{1b}[4;3Hactive TUI")
+        let alternate = try XCTUnwrap(view.terminalContentSnapshot(region: .viewport))
+        XCTAssertTrue(alternate.inputState.isAlternateBuffer)
+
+        session.clearScreen()
+
+        XCTAssertEqual(view.terminalContentSnapshot(region: .viewport), alternate)
+        XCTAssertEqual(view.terminalContentSnapshot(region: .all, buffer: .normal)?.rows.count, rows)
+    }
+
+    @MainActor
+    func testKeyBarArrowsConsumeStickyModifiersAndRespectCursorMode() {
+        let session = makeSession()
+        defer { session.close() }
+        let view = session.terminalView
+        let recorder = TerminalInputRecorder()
+        view.terminalDelegate = recorder
+        view.feed(text: "\u{1b}[?1h")
+
+        view.controlModifier = true
+        session.sendArrow(.left)
+        XCTAssertFalse(view.controlModifier)
+        session.sendArrow(.right)
+
+        view.controlModifier = true
+        view.metaModifier = true
+        session.sendArrow(.up)
+        XCTAssertFalse(view.controlModifier)
+        XCTAssertFalse(view.metaModifier)
+
+        view.metaModifier = true
+        session.sendArrow(.left)
+        XCTAssertFalse(view.metaModifier)
+        XCTAssertEqual(recorder.sent, ["\u{1b}[1;5D", "\u{1b}OC", "\u{1b}[1;7A", "\u{1b}b"])
+    }
+
+    @MainActor
+    func testSnippetSaveFailureKeepsExistingSnippetsAndAllowsRetry() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let url = directory.appending(path: "snippets.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SnippetStore(url: url)
+        let original = store.snippets
+        let draft = SnippetStore.Snippet(title: "List files", command: "ls")
+
+        XCTAssertNil(store.loadError)
+        XCTAssertFalse(store.upsert(draft))
+        XCTAssertNotNil(store.saveError)
+        XCTAssertEqual(store.snippets, original)
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        XCTAssertTrue(store.upsert(draft))
+        XCTAssertNil(store.saveError)
+        XCTAssertEqual(SnippetStore(url: url).snippets, original + [draft])
+    }
+
+    @MainActor
+    func testCorruptSnippetFileReportsLoadErrorAndRejectsEdits() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let corrupt = Data("{".utf8)
+        try corrupt.write(to: url)
+        let store = SnippetStore(url: url)
+
+        XCTAssertNotNil(store.loadError)
+        XCTAssertFalse(store.upsert(SnippetStore.Snippet(title: "List files", command: "ls")))
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
+    }
+
     func testBracketedPastePreservesMultilineBytesAndDoesNotMarkACommandRunning() {
         let text = "echo café\n  echo next\r\n"
         let bytes = TerminalPasteInput.bytes(for: text, bracketed: true)
@@ -81,4 +173,26 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(TerminalPasteInput.bytes(for: text, bracketed: false), Array(text.utf8))
         XCTAssertTrue(TerminalPasteInput.bytes(for: "", bracketed: false).isEmpty)
     }
+
+    @MainActor
+    private func makeSession() -> TerminalSession {
+        TerminalSession(purpose: "Shell", command: nil, startDirectory: nil,
+                        environment: LinuxEnvironment(settings: EnvironmentSettings()),
+                        appearance: AppearanceSettings())
+    }
+}
+
+@MainActor
+private final class TerminalInputRecorder: TerminalViewDelegate {
+    private(set) var sent: [String] = []
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        sent.append(String(decoding: data, as: UTF8.self))
+    }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 }

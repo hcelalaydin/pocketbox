@@ -187,6 +187,13 @@ final class TerminalSession: NSObject, Identifiable {
     }
 
     func sendArrow(_ direction: Arrow) {
+        if terminalView.controlModifier {
+            let modifier = terminalView.metaModifier ? 7 : 5
+            terminalView.controlModifier = false
+            terminalView.metaModifier = false
+            send(text: "\u{1b}[1;\(modifier)\(direction.rawValue)")
+            return
+        }
         if terminalView.metaModifier {
             terminalView.metaModifier = false
             switch direction {
@@ -219,11 +226,13 @@ final class TerminalSession: NSObject, Identifiable {
     }
 
     func clearScreen() {
+        let isAlternateBuffer = terminalView.terminalInputStateSnapshot()?.isAlternateBuffer
         terminalView.selectNone()
-        terminalView.feed(text: "\u{18}\u{1b}[2J\u{1b}[H")
+        if isAlternateBuffer != true {
+            terminalView.feed(text: "\u{18}\u{1b}[2J\u{1b}[H")
+        }
         terminalView.clearScrollback()
-        if status == .running, activity.state == .atPrompt, progress == nil,
-           terminalView.terminalInputStateSnapshot()?.isAlternateBuffer == false {
+        if status == .running, activity.state == .atPrompt, progress == nil, isAlternateBuffer == false {
             send(text: "\u{0c}")
         }
     }
