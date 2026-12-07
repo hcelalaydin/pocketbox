@@ -122,7 +122,7 @@ struct OnboardingView: View {
 
     private var naming: some View {
         page(symbol: "character.cursor.ibeam", title: "Name your machine",
-             text: "This name appears in your prompt, like `\(Formatting.sanitizedHostname(machineName)):~#`. Restart Pocketbox to use a new name.") {
+             text: "New shells show this name in their prompt, like `\(Formatting.sanitizedHostname(machineName)):~#`.") {
             TextField("Machine name", text: $machineName)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -155,7 +155,7 @@ struct OnboardingView: View {
                 .buttonStyle(.borderedProminent)
             }
             .controlSize(.large)
-            .disabled(!model.isReplayingWelcome && !model.environment.phase.isRunning)
+            .disabled(!model.canFinishOnboarding)
         }
     }
 

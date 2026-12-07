@@ -88,6 +88,8 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 
 @property (readonly) BOOL booted;
 @property (readonly, nullable) NSDate *bootDate;
+/// True after a successful boot if the replacement was committed or none was needed.
+@property (readonly) BOOL rootSwapCommitted;
 /// Console output (init and kernel messages). Main thread only.
 @property (readonly) NSString *consoleLog;
 
@@ -118,6 +120,9 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 
 /// Writes a file inside the guest (through the kernel, so fakefs metadata stays consistent).
 - (BOOL)writeGuestFile:(NSString *)path contents:(NSData *)contents mode:(int)mode error:(NSError **)error;
+
+/// Writes /etc/hostname and changes the name reported by the running kernel.
+- (BOOL)applyHostname:(NSString *)hostname error:(NSError **)error;
 
 /// Rewrites /etc/resolv.conf from the host's current DNS servers.
 - (void)refreshDNS;

@@ -92,6 +92,7 @@ static NSURL *FatalMessageURL(void) {
 @interface PBRuntime ()
 @property (readwrite) BOOL booted;
 @property (readwrite, nullable) NSDate *bootDate;
+@property (readwrite) BOOL rootSwapCommitted;
 @property (copy, nullable) NSString *mountedRootPath;
 @property (nonatomic) dispatch_queue_t kernelQueue;
 @property (nonatomic) dispatch_queue_t ioQueue;
@@ -490,11 +491,8 @@ static BOOL PBIsPreviousRoot(NSURL *url) {
                 latestDate = created ?: NSDate.distantPast;
             }
         }
-        if (foundPrevious && !latest) {
-            if (error)
-                *error = PBError(PBRuntimeErrorImportFailed, @"Could not recover the previous Linux system.");
-            return NO;
-        }
+        if (foundPrevious && !latest)
+            NSLog(@"Pocketbox: no usable previous Linux system; using the bundled image.");
         if (latest && ![fm moveItemAtURL:latest toURL:directory error:error])
             return NO;
     }
@@ -507,11 +505,11 @@ static BOOL PBIsPreviousRoot(NSURL *url) {
     return YES;
 }
 
-static NSError *PBCommitRootSwap(NSURL *directory, NSURL **obsoleteRoot) {
+static BOOL PBCommitRootSwap(NSURL *directory, NSURL **obsoleteRoot) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *journal = PBRootSwapJournal(directory);
     if (![fm fileExistsAtPath:journal.path])
-        return nil;
+        return YES;
     NSError *error = nil;
     NSUUID *identifier = PBReadRootSwap(journal, &error);
     if (identifier) {
@@ -522,11 +520,11 @@ static NSError *PBCommitRootSwap(NSURL *directory, NSURL **obsoleteRoot) {
         if (![fm fileExistsAtPath:previous.path] || [fm moveItemAtURL:previous toURL:staging error:&error]) {
             PBRemoveRootArtifact(journal);
             *obsoleteRoot = staging;
-            return nil;
+            return YES;
         }
     }
     NSLog(@"Pocketbox: could not finish Linux system replacement: %@", error);
-    return PBError(PBRuntimeErrorBootFailed, @"Could not finish replacing Linux. Close and reopen Pocketbox to recover.");
+    return NO;
 }
 
 static BOOL PBReadGuestMode(sqlite3_stmt *query, NSString *path, uint32_t *mode) {
@@ -741,6 +739,29 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
     return nil;
 }
 
+static NSData *PBHostnameBytes(NSString *hostname) {
+    const char *bytes = hostname.UTF8String;
+    NSUInteger length = [hostname lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (!bytes || length == 0 || length >= UNAME_LENGTH || memchr(bytes, '\0', length) ||
+        memchr(bytes, '\n', length) || memchr(bytes, '\r', length))
+        return nil;
+    return [NSData dataWithBytes:bytes length:length + 1];
+}
+
+static void PBPublishHostname(NSData *hostname) {
+    // Writers run on the kernel queue, but guest threads can still hold old
+    // pointers. Keep every published string immutable and alive until exit.
+    static NSMutableSet<NSData *> *publishedHostnames;
+    if (!publishedHostnames)
+        publishedHostnames = [NSMutableSet new];
+    NSData *published = [publishedHostnames member:hostname];
+    if (!published) {
+        [publishedHostnames addObject:hostname];
+        published = hostname;
+    }
+    __atomic_store_n(&uname_hostname_override, (const char *)published.bytes, __ATOMIC_RELEASE);
+}
+
 - (BOOL)bootWithConfiguration:(PBBootConfiguration *)config error:(NSError **)error {
     NSAssert(!NSThread.isMainThread, @"boot off the main thread");
     char packedArguments[4096];
@@ -754,7 +775,6 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
     }
     const char *argv = packedArguments;
     __block NSURL *obsoleteRoot = nil;
-    __block NSError *commitError = nil;
     __block int err = 0;
     __block NSString *stage = @"";
     __block BOOL requiresRelaunch = NO;
@@ -774,7 +794,7 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
         if (err < 0) return;
         self.mountedRootPath = config.rootDirectory.path.stringByStandardizingPath;
         proc_ish_version = strdup(config.versionString.UTF8String);
-        uname_hostname_override = strdup(config.hostname.UTF8String);
+        PBPublishHostname(PBHostnameBytes(config.hostname) ?: PBHostnameBytes(@"pocketbox"));
 
         stage = @"creating the first process";
         err = become_first_process();
@@ -859,12 +879,10 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
         current = NULL;
         if (err >= 0) {
             NSURL *cleanup = nil;
-            commitError = PBCommitRootSwap(config.rootDirectory, &cleanup);
-            if (commitError)
-                return;
+            self.rootSwapCommitted = PBCommitRootSwap(config.rootDirectory, &cleanup);
             obsoleteRoot = cleanup;
-            self.booted = YES;
             self.bootDate = [NSDate date];
+            self.booted = YES;
         }
     });
     if (requiresRelaunch) {
@@ -879,13 +897,11 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
                              [NSString stringWithFormat:@"Linux failed while %@ (error %d).%@", stage, err, nextStep]);
         return NO;
     }
-    if (commitError) {
-        if (error)
-            *error = commitError;
-        return NO;
+    if (obsoleteRoot) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            PBRemoveRootArtifact(obsoleteRoot);
+        });
     }
-    if (obsoleteRoot)
-        PBRemoveRootArtifact(obsoleteRoot);
     return YES;
 }
 
@@ -1003,6 +1019,15 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
     return channel;
 }
 
+static int write_guest_file_as_init(NSString *path, NSData *contents, int mode) {
+    current = pid_get_task(1);
+    if (current == NULL)
+        return _ESRCH;
+    int err = write_guest_file(path.fileSystemRepresentation, contents, mode);
+    current = NULL;
+    return err;
+}
+
 - (BOOL)writeGuestFile:(NSString *)path contents:(NSData *)contents mode:(int)mode error:(NSError **)error {
     if (!self.booted) {
         if (error) *error = PBError(PBRuntimeErrorNotBooted, @"Linux is not running yet.");
@@ -1010,17 +1035,36 @@ static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, N
     }
     __block int err = 0;
     dispatch_sync(self.kernelQueue, ^{
-        current = pid_get_task(1);
-        if (current == NULL) {
-            err = _ESRCH;
-            return;
-        }
-        err = write_guest_file(path.fileSystemRepresentation, contents, mode);
-        current = NULL;
+        err = write_guest_file_as_init(path, contents, mode);
     });
     if (err < 0) {
         if (error)
             *error = PBError(PBRuntimeErrorGuestIO, [NSString stringWithFormat:@"Could not write %@ (error %d).", path, err]);
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)applyHostname:(NSString *)hostname error:(NSError **)error {
+    NSData *bytes = PBHostnameBytes(hostname);
+    if (!bytes) {
+        if (error) *error = PBError(PBRuntimeErrorGuestIO, @"The Linux machine name is invalid.");
+        return NO;
+    }
+    if (!self.booted) {
+        if (error) *error = PBError(PBRuntimeErrorNotBooted, @"Linux is not running yet.");
+        return NO;
+    }
+    NSData *contents = [[hostname stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    __block int err = 0;
+    dispatch_sync(self.kernelQueue, ^{
+        err = write_guest_file_as_init(@"/etc/hostname", contents, 0644);
+        if (err >= 0)
+            PBPublishHostname(bytes);
+    });
+    if (err < 0) {
+        if (error)
+            *error = PBError(PBRuntimeErrorGuestIO, [NSString stringWithFormat:@"Could not write /etc/hostname (error %d).", err]);
         return NO;
     }
     return YES;

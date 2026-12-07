@@ -84,6 +84,31 @@ final class AppShellTests: XCTestCase {
         XCTAssertEqual(scene.splitID, first)
         XCTAssertEqual(scene.focusedSessionID, first)
     }
+
+    @MainActor
+    func testFirstRunCanFinishWithoutSessionAfterBootFailure() {
+        let completion = AppModel.OnboardingCompletion(phase: .failed("Boot failed"), isReplay: false)
+
+        XCTAssertEqual(completion, .finishWithoutSession)
+    }
+
+    @MainActor
+    func testFirstRunWaitsForLinuxUntilItCanStartASession() {
+        let startingPhases: [LinuxEnvironment.Phase] = [
+            .idle, .unpacking(progress: 0.5, message: "Preparing Linux"), .booting,
+        ]
+        for phase in startingPhases {
+            XCTAssertEqual(AppModel.OnboardingCompletion(phase: phase, isReplay: false), .waitForLinux)
+        }
+        XCTAssertEqual(AppModel.OnboardingCompletion(phase: .running, isReplay: false), .finishWithSession)
+    }
+
+    @MainActor
+    func testReplayedWelcomeFinishesWithoutSessionRegardlessOfBoot() {
+        for phase in [LinuxEnvironment.Phase.booting, .failed("Boot failed"), .running] {
+            XCTAssertEqual(AppModel.OnboardingCompletion(phase: phase, isReplay: true), .finishWithoutSession)
+        }
+    }
 }
 final class AppShellRecipeTests: XCTestCase {
     func testCRLFRecipeKeepsMetadataAndNormalizesScript() {

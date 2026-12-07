@@ -33,15 +33,17 @@ final class LinuxEnvironment {
     }
     var restoreErrorMessage: String?
     private(set) var pendingSystemChange: PendingSystemChange?
+    @ObservationIgnored private(set) var pendingSystemChangeID = UUID()
 
     let settings: EnvironmentSettings
+    private let defaults: UserDefaults
     /// Extra host folders mounted into Linux (guest path -> host URL), set before start().
     var extraMounts: [String: URL] = [:]
 
-    init(settings: EnvironmentSettings) {
+    init(settings: EnvironmentSettings, defaults: UserDefaults = .standard) {
         self.settings = settings
+        self.defaults = defaults
         lastCrashMessage = PBRuntime.lastFatalMessage()
-        let defaults = UserDefaults.standard
         if let name = defaults.object(forKey: Self.systemChangeKey) as? String {
             pendingSystemChange = .restore(name)
         } else if defaults.bool(forKey: Self.systemChangeKey) {
@@ -60,7 +62,7 @@ final class LinuxEnvironment {
     private static let legacyRestoreKey = "pocketbox.restoreSnapshot"
 
     var hostname: String {
-        Formatting.sanitizedHostname(UserDefaults.standard.string(forKey: "pocketbox.hostname") ?? "pocketbox")
+        Formatting.sanitizedHostname(defaults.string(forKey: "pocketbox.hostname") ?? "pocketbox")
     }
 
     /// bash once a recipe has installed it, busybox sh until then.
@@ -77,6 +79,7 @@ final class LinuxEnvironment {
         }() else { return }
 
         let scheduledChange = phase == .idle ? pendingSystemChange : nil
+        let scheduledChangeID = pendingSystemChangeID
         let root = AppPaths.defaultRoot
         let hostname = hostname
         let projects = AppPaths.projects
@@ -90,16 +93,22 @@ final class LinuxEnvironment {
                 let runtime = PBRuntime.shared()
                 try runtime.recoverRootDirectory(root)
                 let change = await MainActor.run { [weak self] () -> PendingSystemChange? in
-                    guard let self, let scheduledChange, self.pendingSystemChange == scheduledChange else { return nil }
-                    self.cancelPendingSystemChange()
+                    guard self?.pendingSystemChangeID == scheduledChangeID else { return nil }
                     return scheduledChange
                 }
+                var appliedChange = change != nil
                 if case let .restore(name) = change {
                     do {
                         try SnapshotArchive.restore(named: name, to: root)
                     } catch {
                         let message = "Restoring \(name) failed: \(error.localizedDescription)"
-                        await MainActor.run { self?.restoreErrorMessage = message }
+                        await MainActor.run {
+                            self?.restoreErrorMessage = message
+                            if self?.pendingSystemChangeID == scheduledChangeID {
+                                self?.cancelPendingSystemChange()
+                            }
+                        }
+                        appliedChange = false
                         try runtime.recoverRootDirectory(root)
                     }
                 }
@@ -128,6 +137,12 @@ final class LinuxEnvironment {
                 config.fileModes = guest.modes
                 config.extraMounts = mounts
                 try runtime.boot(with: config)
+                if appliedChange {
+                    let committed = runtime.rootSwapCommitted
+                    await MainActor.run {
+                        self?.completeSystemChange(id: scheduledChangeID, committed: committed)
+                    }
+                }
                 let release = (try? String(contentsOf: root.appending(path: "data/etc/alpine-release"), encoding: .utf8))?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 await MainActor.run {
@@ -153,8 +168,13 @@ final class LinuxEnvironment {
         updatePendingSystemChange(nil)
     }
 
+    /// An interrupted boot leaves this request queued for the next launch.
+    func completeSystemChange(id: UUID, committed: Bool) {
+        guard committed, pendingSystemChangeID == id else { return }
+        cancelPendingSystemChange()
+    }
+
     private func updatePendingSystemChange(_ change: PendingSystemChange?) {
-        let defaults = UserDefaults.standard
         switch change {
         case .reset: defaults.set(true, forKey: Self.systemChangeKey)
         case .restore(let name): defaults.set(name, forKey: Self.systemChangeKey)
@@ -163,6 +183,7 @@ final class LinuxEnvironment {
         defaults.removeObject(forKey: Self.legacyResetKey)
         defaults.removeObject(forKey: Self.legacyRestoreKey)
         if change == nil { defaults.removeObject(forKey: Self.systemChangeKey) }
+        pendingSystemChangeID = UUID()
         pendingSystemChange = change
     }
 
@@ -212,6 +233,10 @@ final class LinuxEnvironment {
 
     func writeGuestFile(_ path: String, text: String, mode: Int32 = 0o644) throws {
         try PBRuntime.shared().writeGuestFile(path, contents: Data(text.utf8), mode: mode)
+    }
+
+    func applyHostname(_ hostname: String) throws {
+        try PBRuntime.shared().applyHostname(hostname)
     }
 
     /// Maps a guest path inside ~/projects to the host URL (for Files / Share).

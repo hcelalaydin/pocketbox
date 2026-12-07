@@ -95,6 +95,26 @@ final class RuntimeTests: XCTestCase {
         }
     }
 
+    func testRecoveryLeavesRootMissingForBundledImportWhenLegacyBackupsAreUnusable() throws {
+        try withTemporaryDirectory { directory in
+            let files = FileManager.default
+            let root = directory.appending(path: "default")
+            let missingMetadata = directory.appending(path: ".previous-\(UUID())")
+            let missingData = directory.appending(path: ".previous-\(UUID())")
+            let staging = directory.appending(path: ".import-\(UUID())")
+            try files.createDirectory(at: missingMetadata.appending(path: "data"), withIntermediateDirectories: true)
+            try files.createDirectory(at: missingData, withIntermediateDirectories: false)
+            try Data().write(to: missingData.appending(path: "meta.db"))
+            try files.createDirectory(at: staging, withIntermediateDirectories: false)
+
+            try PBRuntime.shared().recoverRootDirectory(root)
+            try PBRuntime.shared().recoverRootDirectory(root)
+
+            XCTAssertFalse(files.fileExists(atPath: root.path))
+            XCTAssertFalse(files.fileExists(atPath: staging.path))
+        }
+    }
+
     func testRecoveryRollsBackPublishedRootBeforeBootWasConfirmed() throws {
         try withTemporaryDirectory { directory in
             let root = directory.appending(path: "default")
@@ -109,6 +129,61 @@ final class RuntimeTests: XCTestCase {
 
             XCTAssertEqual(try Data(contentsOf: root.appending(path: "meta.db")), oldContents)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [root.lastPathComponent])
+        }
+    }
+
+    @MainActor
+    func testPendingRestorePersistsUntilTheRootSwapCommits() throws {
+        try withIsolatedDefaults { defaults in
+            let settings = EnvironmentSettings()
+            let environment = LinuxEnvironment(settings: settings, defaults: defaults)
+            let archive = FileManager.default.temporaryDirectory.appending(path: "backup.tar.gz")
+            environment.scheduleRestore(archive)
+            let id = environment.pendingSystemChangeID
+
+            // A new launch can recover a restore interrupted before boot finished.
+            XCTAssertEqual(LinuxEnvironment(settings: settings, defaults: defaults).pendingSystemChange,
+                           .restore(archive.lastPathComponent))
+
+            environment.completeSystemChange(id: id, committed: false)
+            XCTAssertEqual(environment.pendingSystemChange, .restore(archive.lastPathComponent))
+            XCTAssertEqual(LinuxEnvironment(settings: settings, defaults: defaults).pendingSystemChange,
+                           .restore(archive.lastPathComponent))
+
+            environment.completeSystemChange(id: id, committed: true)
+            XCTAssertNil(environment.pendingSystemChange)
+            XCTAssertNil(LinuxEnvironment(settings: settings, defaults: defaults).pendingSystemChange)
+        }
+    }
+
+    @MainActor
+    func testEarlierCommitDoesNotClearARescheduledReset() throws {
+        try withIsolatedDefaults { defaults in
+            let settings = EnvironmentSettings()
+            let environment = LinuxEnvironment(settings: settings, defaults: defaults)
+            environment.scheduleReset()
+            let firstID = environment.pendingSystemChangeID
+
+            environment.scheduleReset()
+            let secondID = environment.pendingSystemChangeID
+            XCTAssertNotEqual(firstID, secondID)
+            environment.completeSystemChange(id: firstID, committed: true)
+
+            XCTAssertEqual(environment.pendingSystemChange, .reset)
+            XCTAssertEqual(LinuxEnvironment(settings: settings, defaults: defaults).pendingSystemChange, .reset)
+
+            environment.completeSystemChange(id: secondID, committed: true)
+            XCTAssertNil(LinuxEnvironment(settings: settings, defaults: defaults).pendingSystemChange)
+        }
+    }
+
+    func testLiveHostnameRejectsValuesThatCannotBeWrittenSafely() {
+        let runtime = PBRuntime()
+        let invalid = ["", String(repeating: "é", count: 33), "embedded\u{0}null", "two\nlines"]
+        for hostname in invalid {
+            XCTAssertThrowsError(try runtime.applyHostname(hostname)) {
+                XCTAssertTrue($0.localizedDescription.contains("machine name is invalid"))
+            }
         }
     }
 
@@ -154,6 +229,14 @@ final class RuntimeTests: XCTestCase {
 
         XCTAssertFalse(memory.isLow)
         XCTAssertEqual(memory.usageFraction(physicalMemory: 400), 0.25)
+    }
+
+    @MainActor
+    private func withIsolatedDefaults(_ body: (UserDefaults) throws -> Void) throws {
+        let suite = "RuntimeTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try body(defaults)
     }
 
     private func createRootLayout(at root: URL, metadata: Data) throws {

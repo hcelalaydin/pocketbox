@@ -163,7 +163,29 @@ final class AppModel {
 
     // MARK: Startup
 
+    enum OnboardingCompletion: Equatable {
+        case waitForLinux, finishWithoutSession, finishWithSession
+
+        init(phase: LinuxEnvironment.Phase, isReplay: Bool) {
+            if isReplay {
+                self = .finishWithoutSession
+                return
+            }
+            switch phase {
+            case .idle, .unpacking, .booting: self = .waitForLinux
+            case .failed: self = .finishWithoutSession
+            case .running: self = .finishWithSession
+            }
+        }
+    }
+
+    var canFinishOnboarding: Bool { onboardingCompletion != .waitForLinux }
+    private var onboardingCompletion: OnboardingCompletion {
+        OnboardingCompletion(phase: environment.phase, isReplay: isReplayingWelcome)
+    }
+
     @ObservationIgnored private var launched = false
+    @ObservationIgnored private var onboardingHostnameDraft: String?
     @ObservationIgnored private var pendingOnboardingHostname: String?
 
     func launch() {
@@ -191,29 +213,47 @@ final class AppModel {
         let hostname = Formatting.sanitizedHostname(rawName)
         guard hostname != environment.hostname else { return }
         UserDefaults.standard.set(hostname, forKey: "pocketbox.hostname")
-        pendingOnboardingHostname = hostname
-        if environment.phase.isRunning { writePendingOnboardingHostname() }
+        onboardingHostnameDraft = hostname
+    }
+
+    private func commitOnboardingHostname() {
+        guard let hostname = onboardingHostnameDraft else { return }
+        onboardingHostnameDraft = nil
+        switch environment.phase {
+        case .idle, .failed:
+            // The next boot will read the saved name.
+            pendingOnboardingHostname = nil
+        case .unpacking, .booting:
+            pendingOnboardingHostname = hostname
+        case .running:
+            pendingOnboardingHostname = hostname
+            writePendingOnboardingHostname()
+        }
     }
 
     private func writePendingOnboardingHostname() {
         guard let hostname = pendingOnboardingHostname else { return }
+        pendingOnboardingHostname = nil
         do {
-            try environment.writeGuestFile("/etc/hostname", text: hostname + "\n")
-            pendingOnboardingHostname = nil
+            try environment.applyHostname(hostname)
         } catch {
-            showToast("Could not write the name in Linux. Restart Pocketbox to apply it.",
+            showToast("Could not apply the machine name in Linux.",
                       symbol: "exclamationmark.triangle")
         }
     }
 
     func finishOnboarding(enableJournal: Bool, recipeID: String?, in scene: SceneState) {
         guard !hasCompletedOnboarding else { return }
-        let isReplay = isReplayingWelcome
-        guard isReplay || environment.phase.isRunning else { return }
-        if enableJournal { keepAlive.enableJournal() }
+        let completion = onboardingCompletion
+        guard completion != .waitForLinux else { return }
+        commitOnboardingHostname()
+        if enableJournal {
+            keepAlive.enableJournal()
+            notifier.requestAuthorizationIfNeeded()
+        }
         scene.tab = .terminal
         hasCompletedOnboarding = true
-        guard !isReplay else { return }
+        guard completion == .finishWithSession else { return }
 
         if let recipeID, let recipe = recipes.recipe(recipeID) {
             run(recipe: recipe, in: scene) { [weak self, weak scene] in
