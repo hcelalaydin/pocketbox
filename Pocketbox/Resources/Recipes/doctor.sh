@@ -35,7 +35,12 @@ sed 's/^/  repo  /' /etc/apk/repositories
 pb_step "Tools"
 for tool in bash git curl node npm python3 claude codex; do
     if pb_has "$tool"; then
-        ok "$tool $("$tool" --version 2>/dev/null | head -n 1)"
+        if [ "$tool" = codex ]; then
+            version=$(OPENSSL_armcap=0 codex --version 2>/dev/null | head -n 1)
+        else
+            version=$("$tool" --version 2>/dev/null | head -n 1)
+        fi
+        ok "$tool $version"
     else
         printf '  -     %s not installed\n' "$tool"
     fi

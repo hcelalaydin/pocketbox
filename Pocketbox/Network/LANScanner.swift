@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Fast local network sweep done natively by the app: one ICMP echo to every
 /// address of the subnet (unprivileged ICMP datagram socket, which iOS allows),
@@ -14,11 +15,29 @@ nonisolated enum LANScanner {
         var openPorts: [Int]
         var latencyMS: Double?
         var id: String { address }
+
+        var browserURL: URL? {
+            if openPorts.isEmpty || openPorts.contains(80) { return URL(string: "http://\(address)") }
+            if openPorts.contains(443) { return URL(string: "https://\(address)") }
+            if openPorts.contains(8080) { return URL(string: "http://\(address):8080") }
+            return nil
+        }
     }
 
     static let discoveryPorts = [80, 443, 22, 445, 62078, 8080, 554, 7000]
     static let commonPorts = [21, 22, 23, 53, 80, 81, 139, 443, 445, 548, 554, 631, 1883, 3000, 3389, 5000, 5173, 5900,
                               7000, 8000, 8008, 8080, 8081, 8123, 8443, 8888, 9000, 9100, 32400, 62078]
+
+    // Share the socket budget across Dashboard windows and guest requests.
+    private static let socketQueue = DispatchQueue(label: "dev.pocketbox.lan-scan.sockets", qos: .utility)
+    private static let maxProbeSockets = 64
+    private static let maxDNSLookups = 4
+    private static let dnsQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = maxDNSLookups
+        return queue
+    }()
 
     /// Addresses to scan (at most 1024; larger subnets are clipped to the /22 around `ip`).
     static func hosts(ip: String, prefix: Int) -> [String] {
@@ -38,15 +57,32 @@ nonisolated enum LANScanner {
     }
 
     @concurrent static func scan(ip: String, prefix: Int, probePorts: Bool, bonjour: [DeviceDiscovery.Device]) async -> [Host] {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await scan(ip: ip, prefix: prefix, probePorts: probePorts, bonjour: bonjour,
+                       isCancelled: { cancelled.withLock { $0 } })
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    private static func scan(ip: String, prefix: Int, probePorts: Bool, bonjour: [DeviceDiscovery.Device],
+                             isCancelled: @escaping @Sendable () -> Bool) async -> [Host] {
+        guard !Task.isCancelled else { return [] }
         let targets = hosts(ip: ip, prefix: prefix)
         var found: [String: Host] = [:]
 
-        for (address, latency) in pingSweep(targets) {
+        let replies = await onSocketQueue { pingSweep(targets, isCancelled: isCancelled) }
+        guard !Task.isCancelled else { return [] }
+        for (address, latency) in replies {
             found[address] = Host(address: address, name: nil, foundBy: "ping", openPorts: [], latencyMS: latency)
         }
         let silent = targets.filter { found[$0] == nil }
-        for (address, port) in await connectSweep(silent, ports: discoveryPorts) where found[address] == nil {
-            found[address] = Host(address: address, name: nil, foundBy: "tcp/\(port)", openPorts: [port], latencyMS: nil)
+        let responding = await connectSweep(silent, isCancelled: isCancelled)
+        guard !Task.isCancelled else { return [] }
+        for (address, answer) in responding {
+            found[address] = Host(address: address, name: nil, foundBy: "tcp/\(answer.port)",
+                                  openPorts: answer.open ? [answer.port] : [], latencyMS: nil)
         }
         let inSubnet = Set(targets).union([ip])
         for device in bonjour {
@@ -59,14 +95,21 @@ nonisolated enum LANScanner {
         // Include this device itself.
         if found[ip] == nil { found[ip] = Host(address: ip, name: "this device", foundBy: "self", openPorts: [], latencyMS: 0) }
 
-        await withTaskGroup(of: (String, String?).self) { group in
-            for address in found.keys where found[address]?.name == nil {
-                group.addTask { (address, reverseName(address)) }
+        let unnamed = found.values.filter { $0.name == nil }.map(\.address)
+        for start in stride(from: 0, to: unnamed.count, by: maxDNSLookups) {
+            guard !Task.isCancelled else { return [] }
+            let end = min(start + maxDNSLookups, unnamed.count)
+            await withTaskGroup(of: (String, String?).self) { group in
+                for address in unnamed[start..<end] {
+                    group.addTask { (address, await resolveName(address, isCancelled: isCancelled)) }
+                }
+                for await (address, name) in group { found[address]?.name = name }
             }
-            for await (address, name) in group { found[address]?.name = name }
         }
+        guard !Task.isCancelled else { return [] }
         if probePorts {
-            let open = await connectAll(Array(found.keys), ports: commonPorts)
+            let open = await connectAll(Array(found.keys), isCancelled: isCancelled)
+            guard !Task.isCancelled else { return [] }
             for (address, ports) in open {
                 let existing = found[address]?.openPorts ?? []
                 found[address]?.openPorts = Array(Set(existing + ports)).sorted()
@@ -94,6 +137,12 @@ nonisolated enum LANScanner {
         address.split(separator: ".").compactMap { UInt32($0) }.reduce(0) { $0 << 8 | $1 }
     }
 
+    private static func onSocketQueue<Value: Sendable>(_ work: @escaping @Sendable () -> Value) async -> Value {
+        await withCheckedContinuation { continuation in
+            socketQueue.async { continuation.resume(returning: work()) }
+        }
+    }
+
     // MARK: ICMP
 
     private static func checksum(_ bytes: [UInt8]) -> UInt16 {
@@ -106,13 +155,15 @@ nonisolated enum LANScanner {
     }
 
     /// Sends one echo request to every target and collects replies for ~1.5 s.
-    private static func pingSweep(_ targets: [String]) -> [String: Double] {
+    private static func pingSweep(_ targets: [String], isCancelled: () -> Bool) -> [String: Double] {
+        guard !targets.isEmpty, !isCancelled() else { return [:] }
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
         guard fd >= 0 else { return [:] }
         defer { close(fd) }
         var sent: [String: Date] = [:]
         let identifier = UInt16(truncatingIfNeeded: getpid())
         for (index, target) in targets.enumerated() {
+            guard !isCancelled() else { return [:] }
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
@@ -133,15 +184,17 @@ nonisolated enum LANScanner {
         var replies: [String: Double] = [:]
         let deadline = Date().addingTimeInterval(1.5)
         var buffer = [UInt8](repeating: 0, count: 1500)
-        while Date() < deadline {
+        while !isCancelled(), Date() < deadline {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let remaining = Int32(max(1, deadline.timeIntervalSinceNow * 1000))
-            guard poll(&pfd, 1, remaining) > 0 else { break }
+            let waitMS = Int32(min(100, max(1, deadline.timeIntervalSinceNow * 1000)))
+            let ready = poll(&pfd, 1, waitMS)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0, pfd.revents & Int16(POLLIN) != 0 else { break }
             var from = sockaddr_in()
             var length = socklen_t(MemoryLayout<sockaddr_in>.size)
             let received = withUnsafeMutablePointer(to: &from) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    recvfrom(fd, &buffer, buffer.count, 0, $0, &length)
+                    recvfrom(fd, &buffer, buffer.count, MSG_DONTWAIT, $0, &length)
                 }
             }
             guard received > 0 else { continue }
@@ -160,23 +213,34 @@ nonisolated enum LANScanner {
 
     // MARK: TCP
 
-    /// Non-blocking connects; returns the first port that answered (open or refused both prove a host).
-    private static func connectSweep(_ targets: [String], ports: [Int]) async -> [String: Int] {
-        var result: [String: Int] = [:]
-        for chunk in stride(from: 0, to: targets.count, by: 128).map({ Array(targets[$0..<min($0 + 128, targets.count)]) }) {
-            let probes = chunk.flatMap { address in ports.map { (address, $0) } }
-            for (address, port, _) in probe(probes, timeout: 0.6, countRefusedAsAlive: true) where result[address] == nil {
-                result[address] = port
+    /// Non-blocking connects. Prefer an open port, but a refusal also proves a host is there.
+    private static func connectSweep(_ targets: [String], isCancelled: @escaping @Sendable () -> Bool) async -> [String: (port: Int, open: Bool)] {
+        var result: [String: (port: Int, open: Bool)] = [:]
+        let addressesPerBatch = maxProbeSockets / discoveryPorts.count
+        for start in stride(from: 0, to: targets.count, by: addressesPerBatch) {
+            guard !Task.isCancelled else { break }
+            let end = min(start + addressesPerBatch, targets.count)
+            let probes = targets[start..<end].flatMap { address in discoveryPorts.map { (address, $0) } }
+            let answers = await onSocketQueue {
+                probe(probes[...], timeout: 0.6, countRefusedAsAlive: true, isCancelled: isCancelled)
+            }
+            for (address, port, open) in answers where result[address] == nil || (open && result[address]?.open == false) {
+                result[address] = (port, open)
             }
         }
         return result
     }
 
-    private static func connectAll(_ targets: [String], ports: [Int]) async -> [String: [Int]] {
+    private static func connectAll(_ targets: [String], isCancelled: @escaping @Sendable () -> Bool) async -> [String: [Int]] {
         var result: [String: [Int]] = [:]
-        let probes = targets.flatMap { address in ports.map { (address, $0) } }
-        for chunk in stride(from: 0, to: probes.count, by: 400).map({ Array(probes[$0..<min($0 + 400, probes.count)]) }) {
-            for (address, port, open) in probe(chunk, timeout: 0.8, countRefusedAsAlive: false) where open {
+        let probes = targets.flatMap { address in commonPorts.map { (address, $0) } }
+        for start in stride(from: 0, to: probes.count, by: maxProbeSockets) {
+            guard !Task.isCancelled else { break }
+            let batch = probes[start..<min(start + maxProbeSockets, probes.count)]
+            let answers = await onSocketQueue {
+                probe(batch, timeout: 0.8, countRefusedAsAlive: false, isCancelled: isCancelled)
+            }
+            for (address, port, open) in answers where open {
                 result[address, default: []].append(port)
             }
         }
@@ -184,12 +248,20 @@ nonisolated enum LANScanner {
     }
 
     /// Returns (address, port, open) for every probe that got an answer.
-    private static func probe(_ probes: [(String, Int)], timeout: Double, countRefusedAsAlive: Bool) -> [(String, Int, Bool)] {
-        var sockets: [(Int32, String, Int)] = []
+    private static func probe(_ probes: ArraySlice<(String, Int)>, timeout: Double, countRefusedAsAlive: Bool,
+                              isCancelled: () -> Bool) -> [(String, Int, Bool)] {
+        var waiting: [(Int32, String, Int)] = []
+        defer { waiting.forEach { close($0.0) } }
+        var answered: [(String, Int, Bool)] = []
         for (address, port) in probes {
+            guard !isCancelled() else { return [] }
             let fd = socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else { continue }
-            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                close(fd)
+                continue
+            }
             var on: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             var addr = sockaddr_in()
@@ -200,26 +272,31 @@ nonisolated enum LANScanner {
             let rc = withUnsafePointer(to: &addr) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
             }
-            if rc == 0 || errno == EINPROGRESS {
-                sockets.append((fd, address, port))
+            if rc == 0 {
+                close(fd)
+                answered.append((address, port, true))
+            } else if errno == EINPROGRESS {
+                waiting.append((fd, address, port))
             } else {
+                if errno == ECONNREFUSED && countRefusedAsAlive { answered.append((address, port, false)) }
                 close(fd)
             }
         }
-        defer { sockets.forEach { close($0.0) } }
-        var answered: [(String, Int, Bool)] = []
-        var waiting = sockets
         let deadline = Date().addingTimeInterval(timeout)
-        while !waiting.isEmpty && Date() < deadline {
+        while !waiting.isEmpty, !isCancelled(), Date() < deadline {
             var fds = waiting.map { pollfd(fd: $0.0, events: Int16(POLLOUT), revents: 0) }
-            let ready = poll(&fds, nfds_t(fds.count), Int32(max(1, deadline.timeIntervalSinceNow * 1000)))
+            let waitMS = Int32(min(100, max(1, deadline.timeIntervalSinceNow * 1000)))
+            let ready = poll(&fds, nfds_t(fds.count), waitMS)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             guard ready > 0 else { break }
             var still: [(Int32, String, Int)] = []
             for (index, entry) in waiting.enumerated() {
                 guard fds[index].revents != 0 else { still.append(entry); continue }
                 var error: Int32 = 0
                 var length = socklen_t(MemoryLayout<Int32>.size)
-                getsockopt(entry.0, SOL_SOCKET, SO_ERROR, &error, &length)
+                let rc = getsockopt(entry.0, SOL_SOCKET, SO_ERROR, &error, &length)
+                close(entry.0)
+                guard rc == 0 else { continue }
                 if error == 0 {
                     answered.append((entry.1, entry.2, true))
                 } else if error == ECONNREFUSED && countRefusedAsAlive {
@@ -232,6 +309,14 @@ nonisolated enum LANScanner {
     }
 
     // MARK: Names
+
+    private static func resolveName(_ address: String, isCancelled: @escaping @Sendable () -> Bool) async -> String? {
+        await withCheckedContinuation { continuation in
+            dnsQueue.addOperation {
+                continuation.resume(returning: isCancelled() ? nil : reverseName(address))
+            }
+        }
+    }
 
     private static func reverseName(_ address: String) -> String? {
         var addr = sockaddr_in()

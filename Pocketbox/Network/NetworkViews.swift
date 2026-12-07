@@ -38,18 +38,20 @@ struct NetworkCard: View {
 struct NetworkDevicesView: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
-    @State private var hosts: [LANScanner.Host] = []
-    @State private var subnet = ""
-    @State private var scanning = false
+    @State private var lastResult: (hosts: [LANScanner.Host], interface: NetworkSnapshot.Interface)?
     @State private var scannedPorts = false
     @State private var lastScan: Date?
+    @State private var scanTask: Task<Void, Never>?
 
     var body: some View {
+        let primary = model.bridge.network.primary
+        let result = lastResult?.interface == primary ? lastResult : nil
+        let scanning = scanTask != nil
         List {
             Section {
                 HStack {
                     Button {
-                        Task { await scan(ports: false) }
+                        scan(ports: false)
                     } label: {
                         Label(scanning ? "Scanning…" : "Scan Network", systemImage: "dot.radiowaves.left.and.right")
                     }
@@ -57,7 +59,7 @@ struct NetworkDevicesView: View {
                     Spacer()
                     if scanning { ProgressView() }
                 }
-                Button { Task { await scan(ports: true) } } label: {
+                Button { scan(ports: true) } label: {
                     Label("Scan with Common Ports", systemImage: "door.left.hand.open")
                 }
                 .disabled(scanning)
@@ -69,20 +71,22 @@ struct NetworkDevicesView: View {
             } footer: {
                 Text("Finds devices with ping, TCP probes, reverse DNS and Bonjour. The first scan asks for Local Network permission. iOS does not allow ARP, so MAC addresses are not available.")
             }
-            if !hosts.isEmpty {
-                Section("\(hosts.count) devices on \(subnet)") {
-                    ForEach(hosts) { host in
+            if let result, !result.hosts.isEmpty {
+                let count = result.hosts.count
+                Section("\(count) \(count == 1 ? "device" : "devices") on \(result.interface.subnet)") {
+                    ForEach(result.hosts) { host in
                         HostRow(host: host)
                     }
                 }
-            } else if lastScan != nil && !scanning {
-                Section {
-                    Text("Only this device answered. If you expected more, allow Pocketbox in Settings > Privacy & Security > Local Network.")
-                        .foregroundStyle(.secondary)
-                    Button("Open Settings") { model.open(URL(string: UIApplication.openSettingsURLString)!, forceSafari: true) }
+            }
+            if lastScan != nil, !scanning {
+                if primary == nil {
+                    Section { Text("Connect to Wi-Fi to scan for devices.").foregroundStyle(.secondary) }
+                } else if let result, result.hosts.count <= 1 || model.discovery.permissionProblem {
+                    permissionSection
                 }
             }
-            if !model.discovery.devices.isEmpty {
+            if result != nil, !model.discovery.devices.isEmpty {
                 Section("Bonjour services") {
                     ForEach(model.discovery.devices) { device in
                         VStack(alignment: .leading, spacing: 2) {
@@ -95,19 +99,39 @@ struct NetworkDevicesView: View {
             }
         }
         .navigationTitle("Network")
-        .refreshable { await scan(ports: scannedPorts) }
-        .task { if lastScan == nil { await scan(ports: false) } }
+        .refreshable { await scan(ports: scannedPorts).value }
+        .task { if lastScan == nil { await scan(ports: false).value } }
+        .onDisappear { scanTask?.cancel() }
+        .onChange(of: primary) { _, primary in
+            if lastResult?.interface != primary { lastResult = nil }
+        }
     }
 
-    private func scan(ports: Bool) async {
-        scanning = true
-        scannedPorts = ports
-        if let result = await model.bridge.scanLAN(probePorts: ports) {
-            hosts = result.hosts
-            subnet = result.subnet
+    private var permissionSection: some View {
+        Section {
+            Text(model.discovery.permissionProblem
+                 ? "Check that Pocketbox has Local Network access in Settings."
+                 : "Only this device answered. If you expected more, allow Pocketbox in Settings > Privacy & Security > Local Network.")
+                .foregroundStyle(.secondary)
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { model.open(url, forceSafari: true) }
+            }
         }
-        lastScan = Date()
-        scanning = false
+    }
+
+    @discardableResult
+    private func scan(ports: Bool) -> Task<Void, Never> {
+        if let scanTask { return scanTask }
+        scannedPorts = ports
+        let task = Task {
+            defer { scanTask = nil }
+            let scanResult = await model.bridge.scanLAN(probePorts: ports)
+            guard !Task.isCancelled else { return }
+            lastResult = scanResult
+            lastScan = Date()
+        }
+        scanTask = task
+        return task
     }
 }
 
@@ -130,11 +154,12 @@ private struct HostRow: View {
             }
         }
         .contextMenu {
-            Button { UIPasteboard.general.string = host.address } label: { Label("Copy IP Address", systemImage: "doc.on.doc") }
-            if host.openPorts.contains(80) || host.openPorts.contains(8080) || host.openPorts.contains(443) || host.openPorts.isEmpty {
-                let scheme = host.openPorts.contains(443) && !host.openPorts.contains(80) ? "https" : "http"
-                let port = host.openPorts.contains(8080) && !host.openPorts.contains(80) ? ":8080" : ""
-                Button { if let url = URL(string: "\(scheme)://\(host.address)\(port)") { model.open(url, in: scene) } } label: {
+            Button {
+                UIPasteboard.general.string = host.address
+                model.showToast("Copied", symbol: "doc.on.doc")
+            } label: { Label("Copy IP Address", systemImage: "doc.on.doc") }
+            if let url = host.browserURL {
+                Button { model.open(url, in: scene, forceSafari: !Distribution.previewsLocalServersInApp) } label: {
                     Label("Open in Browser", systemImage: "safari")
                 }
             }

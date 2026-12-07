@@ -45,6 +45,8 @@ final class PortMonitor {
     private(set) var wifiAddress: String?
 
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var isRefreshing = false
+    @ObservationIgnored private var lastRefresh: ContinuousClock.Instant?
     @ObservationIgnored private var firstSeen: [Int: Date] = [:]
     /// Ports seen once; confirmed on the next scan (filters connects in progress).
     @ObservationIgnored private var candidates: Set<Int> = []
@@ -64,10 +66,19 @@ final class PortMonitor {
     }
 
     func refresh() {
+        guard !isRefreshing else { return }
+        // Leave time for in-progress TCP connects to drop out of the candidate set.
+        if let lastRefresh, lastRefresh.duration(to: .now) < .milliseconds(1500) { return }
+        isRefreshing = true
         Task.detached(priority: .utility) {
             let sockets = PBRuntime.listeningSockets().map { ($0.port, $0.address, $0.allInterfaces) }
             let ip = Self.currentWiFiAddress()
-            await MainActor.run { [weak self] in self?.apply(sockets, ip: ip) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.apply(sockets, ip: ip)
+                self.lastRefresh = .now
+                self.isRefreshing = false
+            }
         }
     }
 
@@ -111,10 +122,10 @@ final class PortMonitor {
         defer { freeifaddrs(pointer) }
         for item in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let interface = item.pointee
-            guard interface.ifa_addr.pointee.sa_family == UInt8(AF_INET),
+            guard let address = interface.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
                   String(cString: interface.ifa_name) == "en0" else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len),
+            if getnameinfo(address, socklen_t(address.pointee.sa_len),
                            &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                 return String(cString: host)
             }

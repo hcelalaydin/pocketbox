@@ -29,6 +29,7 @@ final class GuestBridge {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var inFlight: Set<String> = []
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let networkQueue = DispatchQueue(label: "dev.pocketbox.network-snapshot", qos: .utility)
 
     init(discovery: DeviceDiscovery) {
         self.discovery = discovery
@@ -65,8 +66,8 @@ final class GuestBridge {
         }
         pathMonitor.pathUpdateHandler = { [weak self] _ in
             Task { @MainActor in
-                self?.refreshNetwork()
                 self?.onNetworkChange?()
+                self?.refreshNetwork()
             }
         }
         pathMonitor.start(queue: .global(qos: .utility))
@@ -75,21 +76,32 @@ final class GuestBridge {
     // MARK: Network file
 
     func refreshNetwork() {
-        let dns = Self.resolvers()
-        Task.detached(priority: .utility) {
-            let snapshot = NetworkSnapshot.current(gateway: PBRuntime.defaultGatewayIPv4(), dns: dns)
-            let dir = GuestBridge.hostDirectory
-            try? snapshot.shellEnvironment.write(to: dir.appending(path: "network"), atomically: true, encoding: .utf8)
-            try? snapshot.summary.write(to: dir.appending(path: "network.txt"), atomically: true, encoding: .utf8)
-            await MainActor.run { [weak self] in
+        enqueueNetworkRefresh()
+    }
+
+    private func networkSnapshot() async -> NetworkSnapshot {
+        await withCheckedContinuation { continuation in
+            enqueueNetworkRefresh { snapshot in continuation.resume(returning: snapshot) }
+        }
+    }
+
+    private func enqueueNetworkRefresh(completion: (@Sendable (NetworkSnapshot) -> Void)? = nil) {
+        networkQueue.async { [weak self] in
+            let snapshot = NetworkSnapshot.current(gateway: PBRuntime.defaultGatewayIPv4(), dns: Self.resolvers())
+            let directory = Self.hostDirectory
+            BridgeFiles.writeAtomically(Data(snapshot.shellEnvironment.utf8), to: directory, name: "network")
+            BridgeFiles.writeAtomically(Data(snapshot.summary.utf8), to: directory, name: "network.txt")
+            DispatchQueue.main.async { [weak self] in
                 if self?.network != snapshot { self?.network = snapshot }
+                completion?(snapshot)
             }
         }
     }
 
     /// Name servers Linux uses (the file the runtime writes at boot and on network changes).
     nonisolated static func resolvers() -> [String] {
-        let text = (try? String(contentsOf: AppPaths.defaultRootData.appending(path: "etc/resolv.conf"), encoding: .utf8)) ?? ""
+        let url = AppPaths.defaultRootData.appending(path: "etc/resolv.conf")
+        guard let data = BridgeFiles.readRegularFile(url), let text = String(data: data, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").compactMap { line in
             let parts = line.split(separator: " ")
             return parts.count >= 2 && parts[0] == "nameserver" ? String(parts[1]) : nil
@@ -146,9 +158,7 @@ final class GuestBridge {
             let devices = await discovery.scan(seconds: seconds)
             return DeviceDiscovery.table(devices)
         case "net":
-            refreshNetwork()
-            try? await Task.sleep(for: .milliseconds(300))
-            return network.summary
+            return await networkSnapshot().summary
         case "scan":
             let subnet = network.primary?.subnet ?? "your Wi-Fi network"
             guard await consent("Allow a Linux program to scan your network?",
@@ -170,23 +180,22 @@ final class GuestBridge {
     }
 
     /// Native LAN sweep plus Bonjour names; also used by the Dashboard.
-    func scanLAN(probePorts: Bool) async -> (hosts: [LANScanner.Host], subnet: String)? {
-        refreshNetwork()
-        try? await Task.sleep(for: .milliseconds(200))
-        guard let primary = network.primary else { return nil }
+    func scanLAN(probePorts: Bool) async -> (hosts: [LANScanner.Host], interface: NetworkSnapshot.Interface)? {
+        guard !Task.isCancelled else { return nil }
+        let snapshot = await networkSnapshot()
+        guard !Task.isCancelled, let primary = snapshot.primary, network.primary == primary else { return nil }
         let bonjour = await discovery.scan(seconds: 3)
-        let ip = primary.address, prefix = primary.prefixLength
-        let hosts = await Task.detached(priority: .userInitiated) {
-            await LANScanner.scan(ip: ip, prefix: prefix, probePorts: probePorts, bonjour: bonjour)
-        }.value
-        return (hosts, primary.subnet)
+        guard !Task.isCancelled, network.primary == primary else { return nil }
+        let hosts = await LANScanner.scan(ip: primary.address, prefix: primary.prefixLength, probePorts: probePorts, bonjour: bonjour)
+        guard !Task.isCancelled, network.primary == primary else { return nil }
+        return (hosts, primary)
     }
 
     private func scanText(probePorts: Bool) async -> String {
         guard let result = await scanLAN(probePorts: probePorts) else {
             return "No local network connection (Wi-Fi off?). Cellular networks cannot be scanned.\n"
         }
-        var text = LANScanner.table(result.hosts, subnet: result.subnet)
+        var text = LANScanner.table(result.hosts, subnet: result.interface.subnet)
         if result.hosts.count <= 1 {
             text += "Only this device answered. If you expected more, allow Pocketbox in Settings > Privacy & Security > Local Network.\n"
         }

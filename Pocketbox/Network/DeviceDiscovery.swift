@@ -46,14 +46,20 @@ final class DeviceDiscovery: NSObject {
     @ObservationIgnored private var pending: Set<NetService> = []
     @ObservationIgnored private var found: [String: Device] = [:]
 
+    nonisolated static func scanDuration(_ seconds: Double) -> Duration {
+        .seconds(seconds.isFinite ? max(1, min(seconds, 30)) : 4)
+    }
+
     /// Browses for `seconds` and returns everything that resolved.
     func scan(seconds: Double = 4) async -> [Device] {
+        guard !Task.isCancelled else { return [] }
+        let duration = Self.scanDuration(seconds)
         if isScanning {
-            try? await Task.sleep(for: .seconds(seconds))
+            try? await Task.sleep(for: duration)
             return devices
         }
         start()
-        try? await Task.sleep(for: .seconds(max(1, min(seconds, 30))))
+        try? await Task.sleep(for: duration)
         stop()
         return devices
     }
