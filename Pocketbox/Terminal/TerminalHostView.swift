@@ -30,7 +30,7 @@ struct TerminalHostView: UIViewRepresentable {
 }
 
 final class TerminalContainerView: UIView {
-    private weak var current: TerminalView?
+    private weak var current: SessionTerminalView?
     private var wantsFocus = false
     private let placeholder = UIButton(configuration: .gray())
 
@@ -61,7 +61,7 @@ final class TerminalContainerView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ view: TerminalView, focus: Bool, reclaim: Bool) {
+    func show(_ view: SessionTerminalView, focus: Bool, reclaim: Bool) {
         let requestFocus = focus && (!wantsFocus || reclaim)
         wantsFocus = focus
         if current === view && view.superview === self {
@@ -75,7 +75,7 @@ final class TerminalContainerView: UIView {
         }
     }
 
-    private func attach(_ view: TerminalView, focus: Bool) {
+    private func attach(_ view: SessionTerminalView, focus: Bool) {
         if let current, current !== view, current.superview === self { current.removeFromSuperview() }
         view.removeFromSuperview()
         view.translatesAutoresizingMaskIntoConstraints = false
@@ -92,10 +92,11 @@ final class TerminalContainerView: UIView {
         if focus { focusTerminal(view) }
     }
 
-    private func focusTerminal(_ view: TerminalView) {
+    private func focusTerminal(_ view: SessionTerminalView) {
         DispatchQueue.main.async { [weak self, weak view] in
             guard let self, let view, self.wantsFocus, view.superview === self,
-                  self.window?.isKeyWindow == true, !view.isFirstResponder else { return }
+                  self.window?.isKeyWindow == true, !view.isFirstResponder,
+                  !view.keyboardWasDismissed else { return }
             _ = view.becomeFirstResponder()
         }
     }
@@ -110,9 +111,15 @@ final class TerminalContainerView: UIView {
 /// Publishes UIKit keyboard focus so SwiftUI can lay out the terminal key bar.
 final class SessionTerminalView: TerminalView {
     var keyboardFocusChanged: ((Bool) -> Void)?
+    private(set) var keyboardWasDismissed = false
+
+    func dismissKeyboard() {
+        if resignFirstResponder() { keyboardWasDismissed = true }
+    }
 
     override func becomeFirstResponder() -> Bool {
         guard super.becomeFirstResponder() else { return false }
+        keyboardWasDismissed = false
         keyboardFocusChanged?(true)
         return true
     }

@@ -7,14 +7,21 @@ struct TerminalScreen: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
     @State private var shareText: String?
+    @State private var pendingCloseID: UUID?
 
     private var focused: TerminalSession? { model.sessions.session(scene.focusedSessionID) }
+    private var showsTabStrip: Bool {
+        let count = model.sessions.sessions.count
+        return count > 0 && (UIDevice.current.userInterfaceIdiom != .phone || count > 1)
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                TabStrip()
-                Divider()
+                if showsTabStrip {
+                    TabStrip(onClose: requestClose)
+                    Divider()
+                }
                 content
                 if let focused {
                     KeyBar(session: focused, model: model,
@@ -29,6 +36,17 @@ struct TerminalScreen: View {
             .toolbar { toolbar }
             .sheet(item: Binding(get: { shareText.map(ShareItem.init) }, set: { shareText = $0?.text })) { item in
                 ShareSheet(items: [item.text])
+            }
+            .confirmationDialog("Close running tab?", isPresented: Binding(
+                get: { pendingCloseID != nil },
+                set: { if !$0 { pendingCloseID = nil } }
+            ), titleVisibility: .visible, presenting: pendingCloseID) { id in
+                Button("Close Tab", role: .destructive) {
+                    if let session = model.sessions.session(id) { model.close(session) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("The running command will stop.")
             }
         }
     }
@@ -136,7 +154,7 @@ struct TerminalScreen: View {
                         }
                     }
                     Section {
-                        Button(role: .destructive) { model.close(session) } label: {
+                        Button(role: .destructive) { requestClose(session) } label: {
                             Label("Close Tab", systemImage: "xmark")
                         }
                     }
@@ -145,6 +163,14 @@ struct TerminalScreen: View {
                 }
             }
             Button { model.newTab(in: scene) } label: { Label("New Tab", systemImage: "plus") }
+        }
+    }
+
+    private func requestClose(_ session: TerminalSession) {
+        if session.needsCloseConfirmation {
+            pendingCloseID = session.id
+        } else {
+            model.close(session)
         }
     }
 
@@ -221,22 +247,16 @@ private struct ShareItem: Identifiable {
 struct TabStrip: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
+    let onClose: (TerminalSession) -> Void
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(model.sessions.sessions.enumerated()), id: \.element.id) { index, session in
-                        TabChip(session: session, index: index)
+                        TabChip(session: session, index: index, onClose: onClose)
                             .id(session.id)
                     }
-                    Button { model.newTab(in: scene) } label: {
-                        Image(systemName: "plus")
-                            .font(.footnote.weight(.semibold))
-                            .frame(width: 30, height: 30)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("New tab")
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -256,6 +276,7 @@ struct TabChip: View {
     @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
     let session: TerminalSession
     let index: Int
+    let onClose: (TerminalSession) -> Void
 
     var body: some View {
         let focused = scene.focusedSessionID == session.id
@@ -267,7 +288,7 @@ struct TabChip: View {
                 .lineLimit(1)
                 .frame(maxWidth: 150)
             if focused {
-                Button { model.close(session) } label: {
+                Button { onClose(session) } label: {
                     Image(systemName: "xmark").font(.caption2.weight(.bold))
                 }
                 .buttonStyle(.plain)
@@ -284,22 +305,26 @@ struct TabChip: View {
         .contextMenu {
             if scene.isWide {
                 Button {
+                    if model.sessions.session(scene.selectedID) == nil || scene.selectedID == session.id {
+                        guard let otherID = model.sessions.id(after: session.id, step: 1), otherID != session.id else { return }
+                        scene.selectedID = otherID
+                    }
                     scene.splitID = session.id
-                    if scene.selectedID == session.id { scene.selectedID = model.sessions.id(after: session.id, step: 1) }
                     scene.focusedPane = .secondary
                     model.updateVisibility()
                 } label: { Label("Show in Split Pane", systemImage: "rectangle.split.2x1") }
+                    .disabled(model.sessions.sessions.count < 2)
             }
             if supportsMultipleWindows {
                 Button { openWindow(value: session.id) } label: { Label("Open in New Window", systemImage: "macwindow.badge.plus") }
             }
             Button { session.restart() } label: { Label("Restart", systemImage: "arrow.clockwise") }
-            Button(role: .destructive) { model.close(session) } label: { Label("Close", systemImage: "xmark") }
+            Button(role: .destructive) { onClose(session) } label: { Label("Close", systemImage: "xmark") }
         }
-        .draggable(session.id.uuidString)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Tab \(index + 1), \(session.title)\(session.activity.isBusy ? ", running" : "")")
         .accessibilityAddTraits(focused ? .isSelected : [])
+        .accessibilityAction(named: Text("Close Tab")) { onClose(session) }
     }
 
     @ViewBuilder
@@ -325,24 +350,27 @@ struct StatusCards: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if let progress = session.progress {
+            if let progress = session.progress, !session.isProgressCardDismissed {
                 HStack(spacing: 10) {
-                    if let fraction = progress.fraction {
-                        ProgressView(value: fraction).tint(progress.isError ? .red : .accentColor)
-                        Text(fraction, format: .percent.precision(.fractionLength(0)))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    } else {
-                        ProgressView().controlSize(.small)
-                        Text("Working").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
+                    HStack(spacing: 10) {
+                        if let fraction = progress.fraction {
+                            ProgressView(value: fraction).tint(progress.isError ? .red : .accentColor)
+                            Text(fraction, format: .percent.precision(.fractionLength(0)))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        } else {
+                            ProgressView().controlSize(.small)
+                            Text("Working").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                        }
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(session.purpose) progress")
+                    dismissButton("Dismiss progress") { session.isProgressCardDismissed = true }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(.regularMaterial, in: .rect(cornerRadius: 12))
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(session.purpose) progress")
             }
-            if case .exited(let code) = session.status {
+            if case .exited(let code) = session.status, !session.isStatusCardDismissed {
                 HStack {
                     Image(systemName: code == 0 ? "checkmark.circle" : "xmark.octagon")
                         .foregroundStyle(code == 0 ? .green : .red)
@@ -351,16 +379,18 @@ struct StatusCards: View {
                     Spacer()
                     Button("Restart") { session.restart() }.buttonStyle(.borderedProminent).controlSize(.small)
                     Button("Close") { model.close(session) }.buttonStyle(.bordered).controlSize(.small)
+                    dismissButton("Dismiss shell status") { session.isStatusCardDismissed = true }
                 }
                 .padding(10)
                 .background(.regularMaterial, in: .rect(cornerRadius: 12))
             }
-            if case .failed(let message) = session.status {
+            if case .failed(let message) = session.status, !session.isStatusCardDismissed {
                 HStack {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                     Text(message).font(.footnote).lineLimit(3)
                     Spacer()
                     Button("Retry") { session.restart() }.buttonStyle(.borderedProminent).controlSize(.small)
+                    dismissButton("Dismiss shell status") { session.isStatusCardDismissed = true }
                 }
                 .padding(10)
                 .background(.regularMaterial, in: .rect(cornerRadius: 12))
@@ -370,9 +400,22 @@ struct StatusCards: View {
         .padding(.top, 8)
         .animation(.snappy, value: session.progress)
     }
+
+    private func dismissButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.caption.weight(.semibold))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .accessibilityLabel(label)
+    }
 }
 
 struct BootingView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let progress: Double?
     let message: String
@@ -382,7 +425,7 @@ struct BootingView: View {
             Image(systemName: "shippingbox")
                 .font(.system(size: 44, weight: .light))
                 .foregroundStyle(.tint)
-                .symbolEffect(.pulse)
+                .symbolEffect(.pulse, isActive: !reduceMotion)
             Text(title).font(.title3.weight(.semibold))
             if let progress {
                 ProgressView(value: progress).frame(maxWidth: 260)
@@ -394,6 +437,16 @@ struct BootingView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
+    }
+}
+
+extension AppModel {
+    func sessionPinchedFontSize(by delta: Double) {
+        let previousSize = appearance.fontSize
+        sessionRequestsFontSizeChange(delta)
+        if appearance.fontSize != previousSize {
+            showToast("Terminal text \(appearance.fontSize.formatted()) pt", symbol: "textformat.size")
+        }
     }
 }
 

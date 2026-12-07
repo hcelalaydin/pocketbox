@@ -82,9 +82,24 @@ nonisolated enum GuestFiles {
 
     # Prompt: OSC 133 marks let the app know when a command starts and ends,
     # OSC 7 reports the working directory for tab titles and "Open in Files".
+    _pb_osc7_path() {
+        local LC_ALL=C
+        case "$PWD" in
+            *[!a-zA-Z0-9._~/-]*) ;;
+            *) printf '%s' "$PWD"; return ;;
+        esac
+        printf '%s' "$PWD" | LC_ALL=C od -An -v -tu1 | LC_ALL=C awk '{
+            for (i = 1; i <= NF; i++) {
+                byte = $i
+                character = sprintf("%c", byte)
+                if (character == "/" || character ~ /^[a-zA-Z0-9._~-]$/) printf "%s", character
+                else printf "%%%02X", byte
+            }
+        }'
+    }
     _pb_e=$(printf '\033')
     _pb_a=$(printf '\007')
-    PS1="\[${_pb_e}]133;A${_pb_a}${_pb_e}]7;file://pocketbox\${PWD}${_pb_a}\]\[${_pb_e}[1;32m\]\h\[${_pb_e}[0m\]:\[${_pb_e}[1;34m\]\w\[${_pb_e}[0m\]\\\$ \[${_pb_e}]133;B${_pb_a}\]"
+    PS1="\[${_pb_e}]133;A${_pb_a}${_pb_e}]7;file://pocketbox\$(_pb_osc7_path)${_pb_a}\]\[${_pb_e}[1;32m\]\h\[${_pb_e}[0m\]:\[${_pb_e}[1;34m\]\w\[${_pb_e}[0m\]\\\$ \[${_pb_e}]133;B${_pb_a}\]"
     export PS1
 
     if [ -n "$PB_START_DIR" ] && [ -d "$PB_START_DIR" ]; then

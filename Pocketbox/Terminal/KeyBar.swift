@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftTerm
 import UIKit
 
 /// The row above the keyboard: the keys a phone keyboard hides, one tap away.
@@ -12,17 +13,12 @@ struct KeyBar: View {
     @State private var showSnippets = false
 
     private struct Key: Identifiable {
-        let id: String
         let label: String
-        let symbol: String?
-        let send: String
-        let alternate: String?
+        let alternate: String
+        var id: String { label }
 
-        init(_ label: String, symbol: String? = nil, send: String? = nil, alternate: String? = nil) {
-            id = label
+        init(_ label: String, alternate: String) {
             self.label = label
-            self.symbol = symbol
-            self.send = send ?? label
             self.alternate = alternate
         }
     }
@@ -40,20 +36,18 @@ struct KeyBar: View {
                 HStack(spacing: 6) {
                     keyButton("esc", accessibility: "Escape") { press("\u{1b}") }
                     keyButton("tab", symbol: "arrow.right.to.line", accessibility: "Tab") { press("\t") }
-                    toggleButton("ctrl", isOn: $ctrl, accessibility: "Control")
-                    toggleButton("alt", isOn: $alt, accessibility: "Option")
-                    keyButton("↑", symbol: "arrow.up", accessibility: "Up arrow") { arrow("A") }
-                    keyButton("↓", symbol: "arrow.down", accessibility: "Down arrow") { arrow("B") }
-                    keyButton("←", symbol: "arrow.left", accessibility: "Left arrow") { arrow("D") }
-                    keyButton("→", symbol: "arrow.right", accessibility: "Right arrow") { arrow("C") }
-                    keyButton("^C", accessibility: "Interrupt, Control C") { tap(); session.interrupt() }
-                    ForEach(characters) { key in
-                        keyButton(key.label) { press(key.send) }
-                            .simultaneousGesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in
-                                if let alternate = key.alternate { press(alternate) }
-                            })
-                            .accessibilityHint(key.alternate.map { "Long press for \($0)" } ?? "")
+                    toggleButton("ctrl", isOn: ctrl, accessibility: "Control") {
+                        session.terminalView.controlModifier.toggle()
                     }
+                    toggleButton("alt", isOn: alt, accessibility: "Option") {
+                        session.terminalView.metaModifier.toggle()
+                    }
+                    keyButton("↑", symbol: "arrow.up", accessibility: "Up arrow") { arrow(.up) }
+                    keyButton("↓", symbol: "arrow.down", accessibility: "Down arrow") { arrow(.down) }
+                    keyButton("←", symbol: "arrow.left", accessibility: "Left arrow") { arrow(.left) }
+                    keyButton("→", symbol: "arrow.right", accessibility: "Right arrow") { arrow(.right) }
+                    keyButton("^C", accessibility: "Interrupt, Control C") { tap(); session.interrupt() }
+                    ForEach(characters) { alternateKey($0) }
                 }
                 .padding(.horizontal, 6)
             }
@@ -62,7 +56,7 @@ struct KeyBar: View {
                 iconButton("doc.on.clipboard", "Paste") { session.paste() }
                 iconButton("bolt", "Snippets") { showSnippets = true }
                 iconButton("keyboard.chevron.compact.down", "Hide keyboard") {
-                    _ = session.terminalView.resignFirstResponder()
+                    session.terminalView.dismissKeyboard()
                 }
             }
             .padding(.trailing, 6)
@@ -73,13 +67,14 @@ struct KeyBar: View {
         .clipped()
         .allowsHitTesting(isVisible)
         .accessibilityHidden(!isVisible)
-        .onChange(of: ctrl) { _, on in session.terminalView.controlModifier = on }
-        .task(id: ctrl) {
-            // A key typed on the software keyboard consumes SwiftTerm's Ctrl; mirror that here.
-            while ctrl, !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(200))
-                if !session.terminalView.controlModifier { ctrl = false }
-            }
+        .onAppear(perform: syncModifiers)
+        .onReceive(NotificationCenter.default.publisher(for: .terminalViewControlModifierReset,
+                                                        object: session.terminalView)) { _ in
+            syncModifiers()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .terminalViewMetaModifierReset,
+                                                        object: session.terminalView)) { _ in
+            syncModifiers()
         }
         .sheet(isPresented: $showSnippets) {
             SnippetPicker(session: session, model: model)
@@ -89,32 +84,32 @@ struct KeyBar: View {
 
     // MARK: Sending
 
+    private func syncModifiers() {
+        ctrl = session.terminalView.controlModifier
+        alt = session.terminalView.metaModifier
+    }
+
     private func tap() {
         if model.appearance.hapticKeys { UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6) }
     }
 
     private func press(_ text: String) {
         tap()
+        let terminal = session.terminalView
         var output = text
-        if ctrl, let scalar = text.unicodeScalars.first, text.unicodeScalars.count == 1 {
+        if terminal.controlModifier, let scalar = text.unicodeScalars.first, text.unicodeScalars.count == 1 {
             output = Self.control(for: scalar) ?? text
-            ctrl = false
+            terminal.controlModifier = false
         }
-        if alt {
+        if terminal.metaModifier {
             output = "\u{1b}" + output
-            alt = false
+            terminal.metaModifier = false
         }
         session.send(text: output)
     }
 
-    private func arrow(_ direction: Character) {
+    private func arrow(_ direction: TerminalSession.Arrow) {
         tap()
-        if alt {
-            // Option + left/right moves by word in most shells.
-            alt = false
-            session.send(text: direction == "D" ? "\u{1b}b" : direction == "C" ? "\u{1b}f" : "")
-            return
-        }
         session.sendArrow(direction)
     }
 
@@ -136,39 +131,64 @@ struct KeyBar: View {
 
     // MARK: Buttons
 
+    private func alternateKey(_ key: Key) -> some View {
+        keyCap(key.label, alternate: key.alternate)
+            .gesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in press(key.alternate) }
+                .exclusively(before: TapGesture().onEnded { press(key.label) }))
+            .accessibilityLabel(key.label)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { press(key.label) }
+            .accessibilityAction(named: Text("Type \(key.alternate)")) { press(key.alternate) }
+    }
+
     private func keyButton(_ label: String, symbol: String? = nil, accessibility: String? = nil,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Group {
-                if let symbol {
-                    Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
-                } else {
-                    Text(label).font(.system(size: 15, weight: .medium, design: .monospaced))
-                }
-            }
-            .frame(minWidth: 34, minHeight: 34)
-            .padding(.horizontal, 4)
-            .background(Color(uiColor: .secondarySystemFill), in: .rect(cornerRadius: 8))
+            keyCap(label, symbol: symbol)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibility ?? label)
     }
 
-    private func toggleButton(_ label: String, isOn: Binding<Bool>, accessibility: String) -> some View {
+    private func keyCap(_ label: String, symbol: String? = nil, alternate: String? = nil) -> some View {
+        Group {
+            if let symbol {
+                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+            } else {
+                Text(label).font(.system(size: 15, weight: .medium, design: .monospaced))
+            }
+        }
+        .frame(minWidth: 44, minHeight: 44)
+        .background(Color(uiColor: .secondarySystemFill), in: .rect(cornerRadius: 8))
+        .overlay(alignment: .topTrailing) {
+            if let alternate {
+                Text(alternate).font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .padding(4)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func toggleButton(_ label: String, isOn: Bool, accessibility: String,
+                              action: @escaping () -> Void) -> some View {
         Button {
             tap()
-            isOn.wrappedValue.toggle()
+            action()
+            syncModifiers()
         } label: {
             Text(label)
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                .frame(minWidth: 40, minHeight: 34)
-                .foregroundStyle(isOn.wrappedValue ? Color.white : Color.primary)
-                .background(isOn.wrappedValue ? Color.accentColor : Color(uiColor: .secondarySystemFill),
+                .frame(minWidth: 44, minHeight: 44)
+                .foregroundStyle(isOn ? Color.white : Color.primary)
+                .background(isOn ? Color.accentColor : Color(uiColor: .secondarySystemFill),
                             in: .rect(cornerRadius: 8))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibility)
-        .accessibilityAddTraits(isOn.wrappedValue ? .isSelected : [])
+        .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 
     private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -178,7 +198,8 @@ struct KeyBar: View {
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .medium))
-                .frame(width: 36, height: 34)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -193,22 +214,49 @@ struct SnippetPicker: View {
 
     var body: some View {
         NavigationStack {
-            List(model.snippets.snippets) { snippet in
-                Button {
-                    session.send(text: snippet.command + (snippet.runImmediately ? "\r" : ""))
-                    dismiss()
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(snippet.title).foregroundStyle(.primary)
-                        Text(snippet.command).font(.caption.monospaced()).foregroundStyle(.secondary)
+            List {
+                if let error = model.snippets.loadError ?? model.snippets.saveError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                }
+                if model.snippets.snippets.isEmpty {
+                    ContentUnavailableView("No Snippets", systemImage: "bolt",
+                                           description: Text("Use Edit to add a saved command."))
+                }
+                ForEach(model.snippets.snippets) { snippet in
+                    Button {
+                        session.paste(snippet.command)
+                        if snippet.runImmediately, !snippet.command.contains(where: \.isNewline) {
+                            session.send(text: "\r")
+                        }
+                        dismiss()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(snippet.title).foregroundStyle(.primary)
+                            Text(snippet.command).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
             .navigationTitle("Snippets")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    NavigationLink("Edit") { SnippetsEditor() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    NavigationLink("Edit") {
+                        SnippetsEditor()
+                            .safeAreaInset(edge: .top) {
+                                if let error = model.snippets.saveError {
+                                    Label(error, systemImage: "exclamationmark.triangle")
+                                        .font(.footnote)
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.bar)
+                                }
+                            }
+                    }
+                    .disabled(model.snippets.loadError != nil)
                 }
             }
         }

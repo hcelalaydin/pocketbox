@@ -10,7 +10,7 @@ protocol TerminalSessionHost: AnyObject {
     func session(_ session: TerminalSession, postedNotification title: String, body: String)
     func sessionRangBell(_ session: TerminalSession)
     func sessionExited(_ session: TerminalSession)
-    func sessionRequestsFontSizeChange(_ delta: Double)
+    func sessionPinchedFontSize(by delta: Double)
 }
 
 /// One terminal tab: a guest process on a pseudo terminal, plus the SwiftTerm
@@ -30,29 +30,41 @@ final class TerminalSession: NSObject, Identifiable {
         var isError: Bool
     }
 
+    enum Arrow: String {
+        case up = "A", down = "B", right = "C", left = "D"
+    }
+
     let id = UUID()
     let createdAt = Date()
     /// What this tab was opened for (recipe name, "Shell", ...).
     let purpose: String
-    let command: String?
     let startDirectory: String?
 
-    private(set) var status: Status = .starting
+    private(set) var status: Status = .starting {
+        didSet { isStatusCardDismissed = false }
+    }
     private(set) var programTitle: String?
     private(set) var directory: String?
     private(set) var activity = ShellActivity()
-    private(set) var progress: Progress?
+    private(set) var progress: Progress? {
+        didSet { if progress == nil { isProgressCardDismissed = false } }
+    }
+    var isProgressCardDismissed = false
+    var isStatusCardDismissed = false
     var pendingURL: URL?
     var hasUnseenOutput = false
     private(set) var hasKeyboardFocus = false
     /// On screen in some window.
     var isVisible = false { didSet { if isVisible { hasUnseenOutput = false } } }
 
-    @ObservationIgnored let terminalView: TerminalView
+    @ObservationIgnored let terminalView: SessionTerminalView
     @ObservationIgnored weak var host: TerminalSessionHost?
     @ObservationIgnored private var channel: PBTerminalChannel?
     @ObservationIgnored private var scanner = TerminalStreamScanner()
-    @ObservationIgnored private(set) var applicationCursor = false
+    @ObservationIgnored private var startupCommand: String?
+    @ObservationIgnored private var launchedStartupCommand = false
+    @ObservationIgnored private var progressReset: UUID?
+    @ObservationIgnored private var isClosed = false
     @ObservationIgnored private var size = (columns: 80, rows: 24)
     @ObservationIgnored private let environment: LinuxEnvironment
     @ObservationIgnored private let extraEnvironment: [String: String]
@@ -60,7 +72,7 @@ final class TerminalSession: NSObject, Identifiable {
     init(purpose: String, command: String?, startDirectory: String?, environment: LinuxEnvironment,
          appearance: AppearanceSettings, extraEnvironment: [String: String] = [:]) {
         self.purpose = purpose
-        self.command = command
+        startupCommand = command
         self.startDirectory = startDirectory
         self.environment = environment
         self.extraEnvironment = extraEnvironment
@@ -98,22 +110,31 @@ final class TerminalSession: NSObject, Identifiable {
     }
 
     var isAlive: Bool {
-        switch status {
+        guard !isClosed else { return false }
+        return switch status {
         case .starting, .running: true
         default: false
         }
     }
 
+    var needsCloseConfirmation: Bool {
+        activity.isBusy || progress != nil ||
+            (status == .running && launchedStartupCommand && activity.state == .unknown)
+    }
+
     // MARK: Lifecycle
 
     func start() {
+        guard !isClosed, channel == nil else { return }
         do {
-            let channel = try environment.spawnShell(command: command, startDirectory: startDirectory,
+            let channel = try environment.spawnShell(command: startupCommand, startDirectory: startDirectory,
                                                      columns: size.columns, rows: size.rows,
                                                      extraEnvironment: extraEnvironment)
+            launchedStartupCommand = startupCommand?.isEmpty == false
+            startupCommand = nil
             self.channel = channel
-            channel.delegate = self
             status = .running
+            channel.delegate = self
         } catch {
             status = .failed(error.localizedDescription)
             feedNotice("Could not start a shell: \(error.localizedDescription)")
@@ -122,20 +143,36 @@ final class TerminalSession: NSObject, Identifiable {
 
     /// Starts a fresh shell in the same tab after the previous one exited.
     func restart() {
+        guard !isClosed else { return }
+        channel?.delegate = nil
         channel?.close()
         channel = nil
         scanner = TerminalStreamScanner()
         activity = ShellActivity()
-        progress = nil
+        resetProgress()
+        let reset = UUID()
+        progressReset = reset
+        // SwiftTerm posts progress delivery to the main queue, including on a main-actor feed.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, progressReset == reset else { return }
+            progressReset = nil
+        }
         programTitle = nil
-        terminalView.feed(text: "\u{1b}c")
+        terminalView.feed(text: "\u{18}\u{1b}c")
         status = .starting
         start()
     }
 
     func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        channel?.delegate = nil
         channel?.close()
         channel = nil
+        progress = nil
+        terminalView.terminalDelegate = nil
+        if terminalView.isFirstResponder { _ = terminalView.resignFirstResponder() }
+        terminalView.updateUiClosed()
     }
 
     // MARK: Input helpers (key bar, palette, snippets)
@@ -149,9 +186,22 @@ final class TerminalSession: NSObject, Identifiable {
         send(text: command + "\r")
     }
 
-    func sendArrow(_ direction: Character) {
-        let prefix = applicationCursor ? "\u{1b}O" : "\u{1b}["
-        send(text: prefix + String(direction))
+    func sendArrow(_ direction: Arrow) {
+        if terminalView.metaModifier {
+            terminalView.metaModifier = false
+            switch direction {
+            case .up, .down: send(text: "\u{1b}[1;3\(direction.rawValue)")
+            case .left: send(text: "\u{1b}b")
+            case .right: send(text: "\u{1b}f")
+            }
+            return
+        }
+        switch direction {
+        case .up: terminalView.sendKeyUp()
+        case .down: terminalView.sendKeyDown()
+        case .left: terminalView.sendKeyLeft()
+        case .right: terminalView.sendKeyRight()
+        }
     }
 
     func interrupt() {
@@ -160,6 +210,22 @@ final class TerminalSession: NSObject, Identifiable {
 
     func paste() {
         terminalView.paste(nil)
+    }
+
+    func paste(_ text: String) {
+        let bracketed = terminalView.terminalInputStateSnapshot()?.bracketedPasteMode == true
+        let bytes = TerminalPasteInput.bytes(for: text, bracketed: bracketed)
+        if !bytes.isEmpty { terminalView.send(bytes) }
+    }
+
+    func clearScreen() {
+        terminalView.selectNone()
+        terminalView.feed(text: "\u{18}\u{1b}[2J\u{1b}[H")
+        terminalView.clearScrollback()
+        if status == .running, activity.state == .atPrompt, progress == nil,
+           terminalView.terminalInputStateSnapshot()?.isAlternateBuffer == false {
+            send(text: "\u{0c}")
+        }
     }
 
     func applyAppearance(_ appearance: AppearanceSettings) {
@@ -182,10 +248,15 @@ final class TerminalSession: NSObject, Identifiable {
         terminalView.feed(text: "\r\n\u{1b}[2m\(text)\u{1b}[0m\r\n")
     }
 
+    private func resetProgress() {
+        progress = nil
+        terminalView.endProgressReport()
+    }
+
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         guard gesture.state == .ended else { return }
-        if gesture.scale > 1.15 { host?.sessionRequestsFontSizeChange(1) }
-        if gesture.scale < 0.87 { host?.sessionRequestsFontSizeChange(-1) }
+        if gesture.scale > 1.15 { host?.sessionPinchedFontSize(by: 1) }
+        if gesture.scale < 0.87 { host?.sessionPinchedFontSize(by: -1) }
     }
 }
 
@@ -194,7 +265,7 @@ final class TerminalSession: NSObject, Identifiable {
 extension TerminalSession: @preconcurrency PBTerminalChannelDelegate {
     func channel(_ channel: PBTerminalChannel, didReceiveOutput data: Data) {
         guard channel === self.channel else { return }
-        let result = scanner.scan(data)
+        let result = scanner.scan(data, endsProgressAtPrompt: true)
         if !result.output.isEmpty {
             terminalView.feed(byteArray: result.output[...])
         }
@@ -205,8 +276,8 @@ extension TerminalSession: @preconcurrency PBTerminalChannelDelegate {
                     pendingURL = url
                     host?.session(self, wantsToOpen: url, userInitiated: false)
                 }
-            case .applicationCursor(let enabled):
-                applicationCursor = enabled
+            case .applicationCursor:
+                break
             case .promptStart, .promptEnd:
                 if let duration = activity.handle(event) {
                     host?.session(self, finishedCommandAfter: duration)
@@ -219,7 +290,7 @@ extension TerminalSession: @preconcurrency PBTerminalChannelDelegate {
     func channel(_ channel: PBTerminalChannel, processDidExitWithCode code: Int32) {
         guard channel === self.channel else { return }
         status = .exited(code)
-        progress = nil
+        resetProgress()
         activity = ShellActivity()
         feedNotice(code == 0 ? "[Session ended]" : "[Session ended with code \(code)]")
         host?.sessionExited(self)
@@ -246,10 +317,8 @@ extension TerminalSession: TerminalViewDelegate {
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
         guard let directory else { return }
-        if let url = URL(string: directory), url.scheme == "file" {
-            self.directory = url.path
-        } else {
-            self.directory = directory
+        if let path = TerminalDirectory.decodeOSC7(directory) {
+            self.directory = path
         }
     }
 
@@ -283,6 +352,10 @@ extension TerminalSession: TerminalViewDelegate {
     }
 
     func progressReport(source: TerminalView, report: Terminal.ProgressReport) {
+        guard status == .running, progressReset == nil else {
+            if report.state != .remove { source.endProgressReport() }
+            return
+        }
         switch report.state {
         case .remove:
             progress = nil

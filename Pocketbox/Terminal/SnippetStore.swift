@@ -14,6 +14,9 @@ final class SnippetStore {
     }
 
     private(set) var snippets: [Snippet] = []
+    private(set) var loadError: String?
+    private(set) var saveError: String?
+    @ObservationIgnored private let url: URL
 
     static let defaults: [Snippet] = [
         Snippet(title: "Start Claude Code", command: "claude"),
@@ -26,37 +29,56 @@ final class SnippetStore {
         Snippet(title: "Go to projects", command: "cd ~/projects && ls"),
     ]
 
-    init() {
-        if let data = try? Data(contentsOf: AppPaths.snippets),
-           let decoded = try? JSONDecoder().decode([Snippet].self, from: data) {
-            snippets = decoded
-        } else {
+    init(url: URL = AppPaths.snippets) {
+        self.url = url
+        do {
+            snippets = try JSONDecoder().decode([Snippet].self, from: Data(contentsOf: url))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             snippets = Self.defaults
+        } catch {
+            snippets = Self.defaults
+            loadError = "Could not load saved snippets. \(error.localizedDescription)"
         }
     }
 
-    func upsert(_ snippet: Snippet) {
-        if let index = snippets.firstIndex(where: { $0.id == snippet.id }) {
-            snippets[index] = snippet
+    @discardableResult
+    func upsert(_ snippet: Snippet) -> Bool {
+        var updated = snippets
+        if let index = updated.firstIndex(where: { $0.id == snippet.id }) {
+            updated[index] = snippet
         } else {
-            snippets.append(snippet)
+            updated.append(snippet)
         }
-        save()
+        return save(updated)
     }
 
-    func remove(at offsets: IndexSet) {
-        snippets.remove(atOffsets: offsets)
-        save()
+    @discardableResult
+    func remove(at offsets: IndexSet) -> Bool {
+        var updated = snippets
+        updated.remove(atOffsets: offsets)
+        return save(updated)
     }
 
-    func move(from source: IndexSet, to destination: Int) {
-        snippets.move(fromOffsets: source, toOffset: destination)
-        save()
+    @discardableResult
+    func move(from source: IndexSet, to destination: Int) -> Bool {
+        var updated = snippets
+        updated.move(fromOffsets: source, toOffset: destination)
+        return save(updated)
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(snippets) {
-            try? data.write(to: AppPaths.snippets, options: .atomic)
+    private func save(_ updated: [Snippet]) -> Bool {
+        if let loadError {
+            saveError = loadError
+            return false
+        }
+        do {
+            try JSONEncoder().encode(updated).write(to: url, options: .atomic)
+            snippets = updated
+            saveError = nil
+            return true
+        } catch {
+            saveError = "Could not save snippets. \(error.localizedDescription)"
+            return false
         }
     }
 }
