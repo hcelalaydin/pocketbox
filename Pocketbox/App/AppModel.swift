@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import SwiftUI
@@ -35,7 +36,12 @@ final class AppModel {
         let reply: @MainActor (Bool) -> Void
     }
     var hasCompletedOnboarding: Bool {
-        didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "onboarding.done") }
+        didSet {
+            if hasCompletedOnboarding { UserDefaults.standard.set(true, forKey: "onboarding.done") }
+        }
+    }
+    var isReplayingWelcome: Bool {
+        !hasCompletedOnboarding && UserDefaults.standard.bool(forKey: "onboarding.done")
     }
     private(set) var hardwareKeyboardConnected = GCKeyboard.coalesced != nil
 
@@ -50,11 +56,12 @@ final class AppModel {
     let discovery = DeviceDiscovery()
     let bridge: GuestBridge
     let keepAlive: KeepAliveManager
-    @ObservationIgnored let notifier = Notifier()
+    let notifier = Notifier()
 
     /// Open windows. The most recently active one receives app-initiated actions.
     @ObservationIgnored private var scenes = NSHashTable<SceneState>.weakObjects()
-    @ObservationIgnored private(set) weak var activeScene: SceneState?
+    @ObservationIgnored private var activationOrder: [UUID] = []
+    private(set) var activeSceneID: UUID?
 
     init() {
         environment = LinuxEnvironment(settings: settings)
@@ -82,47 +89,82 @@ final class AppModel {
 
     // MARK: Windows
 
-    func register(_ scene: SceneState) {
+    func register(_ scene: SceneState, phase: ScenePhase) {
         scenes.add(scene)
-        if activeScene == nil { activeScene = scene }
         if scene.selectedID == nil {
             scene.selectedID = sessions.sessions.first { id in !allScenes.contains { $0 !== scene && $0.visibleSessionIDs.contains(id.id) } }?.id
                 ?? sessions.sessions.last?.id
         }
-        updateVisibility()
+        setPhase(phase, for: scene)
     }
 
     func unregister(_ scene: SceneState) {
         scenes.remove(scene)
-        if activeScene === scene { activeScene = allScenes.first }
+        activationOrder.removeAll { $0 == scene.id }
+        scene.phase = .background
+        scene.window = nil
+        updateActiveScene()
         updateVisibility()
     }
 
-    func activate(_ scene: SceneState) {
-        activeScene = scene
+    func setPhase(_ phase: ScenePhase, for scene: SceneState) {
+        guard scenes.contains(scene) else { return }
+        let becameActive = phase == .active && scene.phase != .active
+        scene.phase = phase
+        if becameActive { recordActivation(of: scene) }
+        updateActiveScene()
+        updateVisibility()
+    }
+
+    func didBecomeKey(_ scene: SceneState) {
+        guard scene.phase == .active, !isActive(scene) else { return }
+        recordActivation(of: scene)
+        updateActiveScene()
+        updateVisibility()
+    }
+
+    private func recordActivation(of scene: SceneState) {
+        activationOrder.removeAll { $0 == scene.id }
+        activationOrder.append(scene.id)
         scene.reclaimToken += 1
+    }
+
+    private func updateActiveScene() {
+        let activeIDs = Set(allScenes.filter { $0.phase == .active }.map(\.id))
+        activeSceneID = activationOrder.last { activeIDs.contains($0) }
     }
 
     var allScenes: [SceneState] { scenes.allObjects }
 
-    private func target(_ scene: SceneState?) -> SceneState? { scene ?? activeScene ?? allScenes.first }
+    private func target(_ scene: SceneState?) -> SceneState? {
+        if let scene, scenes.contains(scene) { return scene }
+        let scenes = allScenes
+        return scenes.first { $0.id == (activeSceneID ?? activationOrder.last) } ?? scenes.first
+    }
 
     /// The window that shows app-wide questions.
-    func isActive(_ scene: SceneState) -> Bool { target(nil) === scene }
+    func isActive(_ scene: SceneState) -> Bool { activeSceneID == scene.id }
 
     /// Marks which sessions are on screen somewhere (for unseen-output dots).
     func updateVisibility() {
-        let visible = allScenes.reduce(into: Set<UUID>()) { $0.formUnion($1.visibleSessionIDs) }
+        let visible = allScenes.reduce(into: Set<UUID>()) { ids, scene in
+            if scene.phase != .background { ids.formUnion(scene.visibleSessionIDs) }
+        }
         for session in sessions.sessions { session.isVisible = visible.contains(session.id) }
     }
 
     func isOnScreen(_ session: TerminalSession) -> Bool {
-        UIApplication.shared.applicationState == .active && session.isVisible
+        guard let window = session.terminalView.window, let state = window.windowScene?.activationState,
+              state == .foregroundActive || state == .foregroundInactive else { return false }
+        return allScenes.contains { scene in
+            scene.phase != .background && scene.window === window && scene.visibleSessionIDs.contains(session.id)
+        }
     }
 
     // MARK: Startup
 
     @ObservationIgnored private var launched = false
+    @ObservationIgnored private var pendingOnboardingHostname: String?
 
     func launch() {
         guard !launched else { return }
@@ -137,11 +179,52 @@ final class AppModel {
 
     /// Called when Linux reaches the running state.
     func linuxDidStart() {
+        writePendingOnboardingHostname()
         sessions.startPendingSessions()
         ports.start()
         bridge.start()
         bridge.refreshNetwork()
         keepAlive.beginIfPossible()
+    }
+
+    func saveOnboardingHostname(_ rawName: String) {
+        let hostname = Formatting.sanitizedHostname(rawName)
+        guard hostname != environment.hostname else { return }
+        UserDefaults.standard.set(hostname, forKey: "pocketbox.hostname")
+        pendingOnboardingHostname = hostname
+        if environment.phase.isRunning { writePendingOnboardingHostname() }
+    }
+
+    private func writePendingOnboardingHostname() {
+        guard let hostname = pendingOnboardingHostname else { return }
+        do {
+            try environment.writeGuestFile("/etc/hostname", text: hostname + "\n")
+            pendingOnboardingHostname = nil
+        } catch {
+            showToast("Could not write the name in Linux. Restart Pocketbox to apply it.",
+                      symbol: "exclamationmark.triangle")
+        }
+    }
+
+    func finishOnboarding(enableJournal: Bool, recipeID: String?, in scene: SceneState) {
+        guard !hasCompletedOnboarding else { return }
+        let isReplay = isReplayingWelcome
+        guard isReplay || environment.phase.isRunning else { return }
+        if enableJournal { keepAlive.enableJournal() }
+        scene.tab = .terminal
+        hasCompletedOnboarding = true
+        guard !isReplay else { return }
+
+        if let recipeID, let recipe = recipes.recipe(recipeID) {
+            run(recipe: recipe, in: scene) { [weak self, weak scene] in
+                guard let self else { return }
+                let scene = target(scene)
+                guard sessions.session(scene?.selectedID) == nil else { return }
+                newTab(in: scene)
+            }
+        } else {
+            newTab(in: scene)
+        }
     }
 
     // MARK: Tabs
@@ -155,7 +238,9 @@ final class AppModel {
         return session
     }
 
-    func run(recipe: Recipe, in scene: SceneState? = nil) {
+    @ObservationIgnored private var pendingRecipeNotices: Set<String> = []
+
+    func run(recipe: Recipe, in scene: SceneState? = nil, onDecline: (@MainActor () -> Void)? = nil) {
         guard environment.phase.isRunning else {
             showToast("Linux is still starting. Try again in a moment.", symbol: "hourglass")
             return
@@ -163,9 +248,17 @@ final class AppModel {
         // App Review 5.1.2(i): say what the tool will share with its vendor, and get a yes first.
         let noticeKey = "recipe.dataNotice.accepted.\(recipe.id)"
         if !recipe.dataNotice.isEmpty, !UserDefaults.standard.bool(forKey: noticeKey) {
+            guard pendingRecipeNotices.insert(recipe.id).inserted else {
+                onDecline?()
+                return
+            }
             Task {
+                defer { pendingRecipeNotices.remove(recipe.id) }
                 guard await ask(title: "Before you install \(recipe.name)", message: recipe.dataNotice,
-                                allowTitle: "Continue", denyTitle: "Cancel") else { return }
+                                allowTitle: "Continue", denyTitle: "Cancel") else {
+                    onDecline?()
+                    return
+                }
                 UserDefaults.standard.set(true, forKey: noticeKey)
                 run(recipe: recipe, in: scene)
             }
@@ -191,10 +284,8 @@ final class AppModel {
 
     private func place(_ session: TerminalSession, in scene: SceneState?, split: Bool) {
         guard let scene = target(scene) else { return }
-        scene.tab = .terminal
-        if split && scene.isWide {
-            scene.splitID = session.id
-            scene.focusedPane = .secondary
+        if split {
+            scene.showInSplit(session.id)
         } else {
             scene.show(session.id)
         }
@@ -229,13 +320,12 @@ final class AppModel {
     /// Opens a link. With the in-app browser on, local dev servers go to the
     /// side preview on iPad and everything else to a Safari sheet inside the app.
     func open(_ url: URL, in scene: SceneState? = nil, fromProgram: Bool = false, forceSafari: Bool = false) {
-        if !forceSafari, appearance.openLinksInApp, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-           let scene = target(scene) {
-            if !Self.isLocal(url) {
-                scene.browserURL = url
-            } else if !Distribution.previewsLocalServersInApp {
-                UIApplication.shared.open(url)
-            } else if scene.isWide, scene.tab == .terminal {
+        let isWebURL = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+        if isWebURL, Self.linkHost(url) == nil { return }
+        let local = isWebURL && Self.isLocal(url)
+        if !forceSafari, appearance.openLinksInApp, isWebURL,
+           !local || Distribution.previewsLocalServersInApp, let scene = target(scene) {
+            if local, scene.isWide, scene.tab == .terminal {
                 scene.previewURL = url
             } else {
                 scene.browserURL = url
@@ -277,12 +367,43 @@ final class AppModel {
         }
     }
 
-    static func isLocal(_ url: URL) -> Bool {
-        guard let host = url.host()?.lowercased() else { return false }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") { return true }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
-        return parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))
+    nonisolated static func linkHost(_ url: URL) -> String? {
+        guard var host = url.host(percentEncoded: false)?.lowercased() else { return nil }
+        if host.hasSuffix(".") { host.removeLast() }
+        return host.isEmpty ? nil : host
+    }
+
+    nonisolated static func isLocal(_ url: URL) -> Bool {
+        guard let host = linkHost(url) else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") { return true }
+
+        var ipv4 = in_addr()
+        if inet_aton(host, &ipv4) == 1 {
+            return isLocalIPv4(ipv4.s_addr.bigEndian)
+        }
+
+        var ipv6 = in6_addr()
+        let address = host.prefix { $0 != "%" }
+        guard inet_pton(AF_INET6, String(address), &ipv6) == 1 else { return false }
+        return withUnsafeBytes(of: ipv6) { bytes in
+            if bytes.prefix(15).allSatisfy({ $0 == 0 }), bytes[15] <= 1 { return true }
+            if bytes[0] & 0xFE == 0xFC { return true }
+            if bytes[0] == 0xFE, bytes[1] & 0xC0 == 0x80 { return true }
+            if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
+                let mapped = bytes.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                return isLocalIPv4(mapped)
+            }
+            return false
+        }
+    }
+
+    nonisolated private static func isLocalIPv4(_ address: UInt32) -> Bool {
+        let first = address >> 24
+        let second = (address >> 16) & 0xFF
+        return address == 0 || first == 10 || first == 127
+            || (first == 169 && second == 254)
+            || (first == 172 && (16...31).contains(second))
+            || (first == 192 && second == 168)
     }
 
     func showToast(_ message: String, symbol: String = "info.circle", actionTitle: String? = nil,
@@ -332,7 +453,13 @@ extension AppModel: TerminalSessionHost {
         notifier.post(title: "Command finished", body: "\(session.title) finished after \(Formatting.duration(duration)).",
                       sessionID: session.id)
         if !isOnScreen(session) {
-            showToast("\(session.title) finished (\(Formatting.duration(duration)))", symbol: "checkmark.circle")
+            let sessionID = session.id
+            showToast("\(session.title) finished (\(Formatting.duration(duration)))",
+                      symbol: "checkmark.circle", actionTitle: "Show") { [weak self] in
+                guard let self, sessions.session(sessionID) != nil else { return }
+                target(nil)?.show(sessionID)
+                updateVisibility()
+            }
         }
     }
 

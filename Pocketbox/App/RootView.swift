@@ -6,12 +6,13 @@ struct RootView: View {
     @Environment(SceneState.self) private var scene
 
     var body: some View {
+        let model = model
         @Bindable var scene = scene
         Group {
             if model.hasCompletedOnboarding {
                 MainTabs()
             } else {
-                OnboardingView()
+                OnboardingView(machineName: model.environment.hostname)
             }
         }
         .overlay(alignment: .top) { ToastView() }
@@ -20,14 +21,15 @@ struct RootView: View {
                 .ignoresSafeArea()
                 .presentationSizing(.page)
         }
-        .alert(model.consentRequest?.title ?? "",
-               isPresented: Binding(get: { model.consentRequest != nil && model.isActive(scene) },
-                                    set: { _ in }),
-               presenting: model.consentRequest) { request in
-            Button(request.allowTitle) { request.reply(true) }
-            Button(request.denyTitle, role: .cancel) { request.reply(false) }
-        } message: { request in
-            Text(request.message)
+        .background {
+            ConsentPresenter(scene: scene, request: model.isActive(scene) ? model.consentRequest : nil) { id in
+                model.isActive(scene) && model.consentRequest?.id == id
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIWindow.didBecomeKeyNotification)) { notification in
+            if let window = notification.object as? UIWindow, scene.window === window {
+                model.didBecomeKey(scene)
+            }
         }
         .alert("Linux stopped unexpectedly last time",
                isPresented: Binding(get: { model.environment.lastCrashMessage != nil },
@@ -40,10 +42,96 @@ struct RootView: View {
     }
 }
 
+/// Presents from the active window's topmost controller so a sheet can stay open.
+private struct ConsentPresenter: UIViewRepresentable {
+    let scene: SceneState
+    let request: AppModel.ConsentRequest?
+    let isCurrent: (UUID) -> Bool
+
+    func makeUIView(context: Context) -> AnchorView {
+        let anchor = AnchorView()
+        anchor.scene = scene
+        anchor.isOpaque = false
+        anchor.isUserInteractionEnabled = false
+        return anchor
+    }
+
+    func updateUIView(_ view: AnchorView, context: Context) {
+        view.show(request, isCurrent: isCurrent)
+    }
+
+    static func dismantleUIView(_ view: AnchorView, coordinator: Void) {
+        view.show(nil, isCurrent: { _ in false })
+    }
+
+    final class AnchorView: UIView {
+        weak var scene: SceneState?
+        private var requestID: UUID?
+        private var presentationTask: Task<Void, Never>?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window { scene?.window = window }
+        }
+
+        func show(_ request: AppModel.ConsentRequest?, isCurrent: @escaping (UUID) -> Bool) {
+            guard requestID != request?.id else { return }
+            requestID = request?.id
+            presentationTask?.cancel()
+            guard let request else { return }
+            presentationTask = Task { [weak self] in
+                var alert: UIAlertController?
+                var hasAppeared = false
+                defer {
+                    if let alert, alert.presentingViewController != nil, !alert.isBeingDismissed {
+                        alert.dismiss(animated: true)
+                    }
+                }
+                while !Task.isCancelled, isCurrent(request.id), self != nil {
+                    if let alert {
+                        // UIKit does not call an action handler when a presenting sheet is dismissed.
+                        let isAttached = alert.viewIfLoaded?.window != nil
+                        if alert.presentingViewController == nil || (hasAppeared && !isAttached) {
+                            request.reply(false)
+                            return
+                        }
+                        hasAppeared = hasAppeared || isAttached
+                    } else if let presenter = self?.presenter {
+                        let controller = UIAlertController(title: request.title, message: request.message,
+                                                           preferredStyle: .alert)
+                        controller.addAction(UIAlertAction(title: request.allowTitle, style: .default) { _ in
+                            request.reply(true)
+                        })
+                        controller.addAction(UIAlertAction(title: request.denyTitle, style: .cancel) { _ in
+                            request.reply(false)
+                        })
+                        presenter.present(controller, animated: true)
+                        if controller.presentingViewController != nil { alert = controller }
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+        }
+
+        private var presenter: UIViewController? {
+            guard window?.windowScene?.activationState == .foregroundActive,
+                  var controller = window?.rootViewController else { return nil }
+            while let presented = controller.presentedViewController {
+                guard !presented.isBeingPresented, !presented.isBeingDismissed else { return nil }
+                controller = presented
+            }
+            guard !(controller is UIAlertController), controller.viewIfLoaded?.window != nil,
+                  controller.transitionCoordinator == nil else { return nil }
+            return controller
+        }
+    }
+}
+
 /// Tab bar on iPhone, sidebar on iPad (sidebarAdaptable).
 struct MainTabs: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
+    @State private var paletteAction: (@MainActor () -> Void)?
 
     var body: some View {
         @Bindable var scene = scene
@@ -67,7 +155,23 @@ struct MainTabs: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
-        .sheet(isPresented: $scene.showPalette) { CommandPalette() }
+        .sheet(isPresented: $scene.showPalette, onDismiss: runPaletteAction) {
+            CommandPalette { action in
+                guard paletteAction == nil else { return }
+                paletteAction = action
+                scene.showPalette = false
+            }
+        }
+        .sheet(isPresented: $scene.showGuides) {
+            NavigationStack {
+                GuidesView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { scene.showGuides = false }
+                        }
+                    }
+            }
+        }
         .onChange(of: scene.tab) { _, tab in
             // The terminal keeps keyboard focus otherwise, and its key bar would float over other tabs.
             if tab != .terminal {
@@ -79,6 +183,12 @@ struct MainTabs: View {
             }
             model.updateVisibility()
         }
+    }
+
+    private func runPaletteAction() {
+        let action = paletteAction
+        paletteAction = nil
+        action?()
     }
 }
 
@@ -114,7 +224,7 @@ struct ToastView: View {
             .padding(.top, 6)
             .transition(.move(edge: .top).combined(with: .opacity))
             .onTapGesture { model.toast = nil }
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .contain)
         }
     }
 }

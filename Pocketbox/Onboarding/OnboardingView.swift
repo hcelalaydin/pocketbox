@@ -7,7 +7,11 @@ struct OnboardingView: View {
     @Environment(SceneState.self) private var scene
     @State private var step = 0
     @State private var starter: Starter = .claude
-    @State private var machineName = "pocketbox"
+    @State private var machineName: String
+
+    init(machineName: String) {
+        _machineName = State(initialValue: machineName)
+    }
 
     enum Starter: String, CaseIterable, Identifiable {
         case claude, codex, node, python, bare
@@ -52,6 +56,21 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            HStack {
+                if step > 0 {
+                    Button("Back", systemImage: "chevron.left") { step -= 1 }
+                }
+                Spacer()
+                Text("Step \(step + 1) of 4")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if model.isReplayingWelcome {
+                    Button("Close") { model.finishOnboarding(enableJournal: false, recipeID: nil, in: scene) }
+                }
+            }
+            .frame(minHeight: 44)
+            .padding(.horizontal, 24)
+
             TabView(selection: $step) {
                 welcome.tag(0)
                 starterPicker.tag(1)
@@ -63,6 +82,7 @@ struct OnboardingView: View {
             setupStatus
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .onChange(of: machineName) { _, name in model.saveOnboardingHostname(name) }
     }
 
     // MARK: Pages
@@ -82,26 +102,18 @@ struct OnboardingView: View {
 
     private var starterPicker: some View {
         page(symbol: "wand.and.stars", title: "What do you want to do first?",
-             text: "Pocketbox sets it up for you in the first tab. You can run any of these later from Recipes.") {
+             text: model.isReplayingWelcome
+                ? "Run any of these from the Recipes tab."
+                : "Pocketbox sets it up for you in the first tab. You can run any of these later from Recipes.") {
             VStack(spacing: 10) {
                 ForEach(Starter.allCases) { option in
-                    Button { starter = option } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: option.symbol).font(.title3).frame(width: 30).foregroundStyle(.tint)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(option.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                                Text(option.detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
-                            }
-                            Spacer()
-                            Image(systemName: starter == option ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(starter == option ? Color.accentColor : .secondary)
-                        }
-                        .padding(12)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(starter == option ? Color.accentColor : .clear, lineWidth: 1.5))
+                    if model.isReplayingWelcome {
+                        starterRow(option)
+                    } else {
+                        Button { starter = option } label: { starterRow(option) }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(starter == option ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(starter == option ? .isSelected : [])
                 }
             }
             primary("Continue") { step = 2 }
@@ -110,16 +122,13 @@ struct OnboardingView: View {
 
     private var naming: some View {
         page(symbol: "character.cursor.ibeam", title: "Name your machine",
-             text: "Shown in your prompt, like `\(Formatting.sanitizedHostname(machineName)):~#`. You are the administrator (root) of this Linux.") {
+             text: "This name appears in your prompt, like `\(Formatting.sanitizedHostname(machineName)):~#`. Restart Pocketbox to use a new name.") {
             TextField("Machine name", text: $machineName)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .padding(14)
                 .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
-            primary("Continue") {
-                UserDefaults.standard.set(Formatting.sanitizedHostname(machineName), forKey: "pocketbox.hostname")
-                step = 3
-            }
+            primary("Continue") { step = 3 }
         }
     }
 
@@ -133,19 +142,20 @@ struct OnboardingView: View {
             }
             HStack(spacing: 12) {
                 Button {
-                    finish(enableJournal: false)
+                    model.finishOnboarding(enableJournal: false, recipeID: starter.recipeID, in: scene)
                 } label: {
                     Text("Not Now").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .buttonStyle(.bordered)
                 Button {
-                    finish(enableJournal: true)
+                    model.finishOnboarding(enableJournal: true, recipeID: starter.recipeID, in: scene)
                 } label: {
                     Text("Turn On Journal").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
             }
             .controlSize(.large)
+            .disabled(!model.isReplayingWelcome && !model.environment.phase.isRunning)
         }
     }
 
@@ -167,14 +177,37 @@ struct OnboardingView: View {
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Button("Retry") { model.environment.start() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
         .padding(.vertical, 12)
         .background(.bar)
     }
 
     // MARK: Building blocks
+
+    private func starterRow(_ option: Starter) -> some View {
+        let isSelected = !model.isReplayingWelcome && starter == option
+        return HStack(spacing: 12) {
+            Image(systemName: option.symbol).font(.title3).frame(width: 30).foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(option.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                Text(option.detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+            }
+            Spacer()
+            if !model.isReplayingWelcome {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+            }
+        }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(isSelected ? Color.accentColor : .clear, lineWidth: 1.5))
+    }
 
     private func page<Content: View>(symbol: String, title: String, text: String, @ViewBuilder content: () -> Content) -> some View {
         ScrollView {
@@ -204,24 +237,5 @@ struct OnboardingView: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
         .padding(.top, 8)
-    }
-
-    private func finish(enableJournal: Bool) {
-        if enableJournal { model.keepAlive.enableJournal() }
-        model.hasCompletedOnboarding = true
-        scene.tab = .terminal
-        let recipeID = starter.recipeID
-        Task {
-            // Wait for Linux, then open the first tab with the chosen recipe running.
-            while !model.environment.phase.isRunning {
-                if case .failed = model.environment.phase { break }
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-            if let recipeID, let recipe = model.recipes.recipe(recipeID) {
-                model.run(recipe: recipe, in: scene)
-            } else {
-                model.newTab(in: scene)
-            }
-        }
     }
 }

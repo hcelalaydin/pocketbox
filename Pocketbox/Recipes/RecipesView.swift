@@ -32,7 +32,7 @@ struct RecipesView: View {
             .alert("New Recipe", isPresented: $creating) {
                 TextField("Name", text: $newName)
                 Button("Create") {
-                    let name = newName.trimmingCharacters(in: .whitespaces)
+                    let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !name.isEmpty else { return }
                     let recipe = model.recipes.create(name: name)
                     path.append(recipe.id)
@@ -76,9 +76,10 @@ struct RecipeRow: View {
 struct RecipeDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
+    @Environment(\.dismiss) private var dismiss
     let recipe: Recipe
     @State private var editing = false
-    @State private var draft = ""
+    @State private var draft = Data()
     @State private var confirmReset = false
 
     var body: some View {
@@ -94,7 +95,7 @@ struct RecipeDetailView: View {
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!model.environment.phase.isRunning)
+                    .disabled(editing || !model.environment.phase.isRunning)
                     if !model.environment.phase.isRunning {
                         Text("Available once Linux has started.").font(.caption).foregroundStyle(.secondary)
                     }
@@ -114,7 +115,7 @@ struct RecipeDetailView: View {
             }
             Section {
                 if editing {
-                    CodeTextView(text: $draft, editable: true, fontSize: 12)
+                    CodeTextView(contents: $draft, editable: true, font: .monospacedSystemFont(ofSize: 12, weight: .regular))
                         .frame(minHeight: 360)
                         .listRowInsets(EdgeInsets())
                 } else {
@@ -138,14 +139,17 @@ struct RecipeDetailView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = false } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        model.recipes.save(id: recipe.id, script: draft)
+                        model.recipes.save(id: recipe.id, script: String(decoding: draft, as: UTF8.self))
                         editing = false
                     }
                 }
             } else {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button { draft = recipe.script; editing = true } label: { Label("Edit Script", systemImage: "pencil") }
+                        Button {
+                            draft = Data(recipe.script.utf8)
+                            editing = true
+                        } label: { Label("Edit Script", systemImage: "pencil") }
                         ShareLink(item: recipe.script, preview: SharePreview("\(recipe.id).sh"))
                         if recipe.isCustomized {
                             Button(role: .destructive) { confirmReset = true } label: {
@@ -158,7 +162,12 @@ struct RecipeDetailView: View {
         }
         .confirmationDialog(recipe.isUserCreated ? "Delete this recipe?" : "Reset to the original script?",
                             isPresented: $confirmReset, titleVisibility: .visible) {
-            Button(recipe.isUserCreated ? "Delete" : "Reset", role: .destructive) { model.recipes.reset(id: recipe.id) }
+            Button(recipe.isUserCreated ? "Delete" : "Reset", role: .destructive) {
+                model.recipes.reset(id: recipe.id)
+                if recipe.isUserCreated, model.recipes.recipe(recipe.id) == nil {
+                    dismiss()
+                }
+            }
         }
     }
 }

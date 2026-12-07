@@ -47,6 +47,7 @@ final class RecipeStore {
     }
 
     func save(id: String, script: String) {
+        let script = Recipe.normalizedScript(script)
         try? script.write(to: AppPaths.userRecipes.appending(path: "\(id).sh"), atomically: true, encoding: .utf8)
         reload()
     }

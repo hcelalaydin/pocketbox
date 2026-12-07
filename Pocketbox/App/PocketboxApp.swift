@@ -45,11 +45,11 @@ struct WindowRoot: View {
                     scene.selectedID = initialSessionID
                 }
                 scene.isWide = sizeClass == .regular
-                model.register(scene)
+                model.register(scene, phase: phase)
             }
             .onDisappear { model.unregister(scene) }
             .onChange(of: phase) { _, phase in
-                if phase == .active { model.activate(scene) }
+                model.setPhase(phase, for: scene)
             }
             .onChange(of: sizeClass) { _, size in
                 scene.isWide = size == .regular
@@ -89,7 +89,7 @@ struct PocketboxCommands: Commands {
             Button("Send Escape") { model.sessions.session(scene?.focusedSessionID)?.send(text: "\u{1b}") }
                 .keyboardShortcut(".", modifiers: .command)
             Button("Interrupt (Ctrl-C)") { model.sessions.session(scene?.focusedSessionID)?.interrupt() }
-            Button("Clear Screen") { model.sessions.session(scene?.focusedSessionID)?.run("clear") }
+            Button("Clear Screen") { model.sessions.session(scene?.focusedSessionID)?.clearScreen() }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
             Divider()
             Button("Next Tab") { select(step: 1) }
@@ -112,6 +112,9 @@ struct PocketboxCommands: Commands {
                 .keyboardShortcut("+", modifiers: .command)
             Button("Smaller Text") { model.sessionRequestsFontSizeChange(-1) }
                 .keyboardShortcut("-", modifiers: .command)
+            Divider()
+            Button("Guides") { scene?.showGuides = true }
+                .disabled(scene == nil || !model.hasCompletedOnboarding)
         }
         CommandMenu("Go") {
             Button("Terminal") { scene?.tab = .terminal }.keyboardShortcut("1", modifiers: [.command, .option])

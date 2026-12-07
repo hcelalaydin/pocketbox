@@ -34,6 +34,7 @@ nonisolated struct Recipe: Identifiable, Hashable, Sendable {
     /// Parses a recipe script. Unknown header keys are ignored; a script with
     /// no header still works, named after its id.
     static func parse(id: String, script: String) -> Recipe {
+        let script = normalizedScript(script)
         var recipe = Recipe(id: id, name: id, summary: "", category: "Other", icon: "shippingbox",
                             size: "", needsNetwork: false, runs: [], order: 1000, script: script)
         for rawLine in script.split(separator: "\n", omittingEmptySubsequences: false).prefix(60) {
@@ -61,6 +62,10 @@ nonisolated struct Recipe: Identifiable, Hashable, Sendable {
         return recipe
     }
 
+    static func normalizedScript(_ script: String) -> String {
+        script.replacingOccurrences(of: "\r\n", with: "\n")
+    }
+
     /// File-name safe id for a user-created recipe.
     static func makeID(from name: String) -> String {
         let slug = name.lowercased().map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? $0 : "-" }
@@ -69,7 +74,8 @@ nonisolated struct Recipe: Identifiable, Hashable, Sendable {
     }
 
     static func template(name: String) -> String {
-        """
+        let name = name.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return """
         #!/bin/sh
         # name: \(name)
         # summary: Describe what this recipe sets up.
@@ -85,7 +91,7 @@ nonisolated struct Recipe: Identifiable, Hashable, Sendable {
         pb_step "Installing packages"
         pb_apk git
 
-        pb_done "\(name) is ready"
+        pb_done \(Formatting.shellQuote(name + " is ready"))
 
         """
     }

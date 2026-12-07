@@ -11,16 +11,16 @@ struct GuidesView: View {
 
     static let guides: [Guide] = [
         Guide(id: "first-app", title: "Your first app with Claude Code", symbol: "sparkles", body: """
-        1. Open **Recipes** and run **Claude Code**. It takes a few minutes the first time.
+        1. Open **Recipes**, select **Claude Code**, then tap **Run in New Tab**. Installation takes a few minutes the first time.
         2. When it says *Claude Code is ready*, type these lines in the terminal, pressing Return after each:
 
         `mkdir -p ~/projects/my-app && cd ~/projects/my-app`
 
         `claude`
 
-        3. Choose how to sign in. Pocketbox asks to open the sign-in page in Safari. Sign in, and if a code appears, copy it, switch back and paste it (long-press the terminal, then **Paste**).
+        3. Choose how to sign in. Pocketbox opens the sign-in page in a Safari sheet or the Safari app, depending on **Settings > Links**. If the page gives you a code, copy it, return to the terminal and tap **Paste** on the key bar.
         4. Describe what you want, for example: *Make a small to-do list web page with Vite and React, and start the dev server.*
-        5. When the server starts, Pocketbox shows **Open in Safari**. Tap it.
+        5. When Pocketbox shows the server banner, tap **Open**.
 
         Tip: on iPad, put Pocketbox and Safari side by side with Split View so both stay active.
         """),
@@ -34,7 +34,7 @@ struct GuidesView: View {
         Guide(id: "files", title: "Get your files out", symbol: "folder", body: """
         Everything in `~/projects` is a normal folder on your iPhone or iPad.
 
-        - Open the **Files** app and go to **On My iPhone > Pocketbox > Projects**.
+        - In the **Files** app, open **On My iPhone** or **On My iPad**, then **Pocketbox > Projects**.
         - In Pocketbox's **Files** tab, long-press a file or folder and choose **Share** to AirDrop it, save it to iCloud Drive, or send it. Folders are zipped for you.
         - Import files with the **+** button, or drag them in on iPad.
         - Use git to push to GitHub: run the **Git identity and SSH key** recipe first.
@@ -47,6 +47,7 @@ struct GuidesView: View {
         - **Ctrl-C** (the `^C` key above the keyboard) stops the running program.
         - Press **↑** to bring back the last command.
         - Long-press keys on the key bar for alternates: `/` gives `\\`, `-` gives `_`.
+        - Tap the clipboard on the key bar to **Paste**.
         - **Bolt** on the key bar opens your saved snippets. **⌘K** on a keyboard opens the command palette.
         - Pinch the terminal to change the text size.
         """),

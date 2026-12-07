@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 /// State that belongs to one window. On iPad every window (Split View, Stage
 /// Manager, multiple windows) has its own tab, selected terminal, split pane
@@ -17,6 +18,7 @@ final class SceneState: Identifiable {
     var splitID: UUID?
     var focusedPane: Pane = .primary
     var showPalette = false
+    var showGuides = false
     /// A guest directory the Files tab should open next ("Show in Files").
     var filesPath: String?
     /// Full in-app browser (SFSafariViewController) for web pages and sign-ins.
@@ -25,6 +27,8 @@ final class SceneState: Identifiable {
     var previewURL: URL?
     /// Updated by the views; true when there is room for side-by-side panes.
     var isWide = false
+    var phase: ScenePhase = .background
+    @ObservationIgnored weak var window: UIWindow?
     /// Bumped when the window becomes active, so it takes its terminals back from other windows.
     var reclaimToken = 0
 
@@ -38,6 +42,23 @@ final class SceneState: Identifiable {
         if let selectedID { ids.insert(selectedID) }
         if isWide, let splitID { ids.insert(splitID) }
         return ids
+    }
+
+    func showInSplit(_ id: UUID) {
+        guard isWide else {
+            show(id)
+            return
+        }
+        guard let selectedID else {
+            splitID = nil
+            focusedPane = .primary
+            show(id)
+            return
+        }
+        guard id != selectedID else { return }
+        tab = .terminal
+        splitID = id
+        focusedPane = .secondary
     }
 
     /// Puts a session in the focused pane.

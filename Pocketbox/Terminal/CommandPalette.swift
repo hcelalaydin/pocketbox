@@ -6,6 +6,8 @@ struct CommandPalette: View {
     @Environment(SceneState.self) private var scene
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
+    let onSelect: (@escaping @MainActor () -> Void) -> Void
 
     private struct Item: Identifiable {
         let id: String
@@ -13,7 +15,7 @@ struct CommandPalette: View {
         let subtitle: String?
         let symbol: String
         let section: String
-        let action: () -> Void
+        let action: @MainActor () -> Void
     }
 
     private var items: [Item] {
@@ -28,7 +30,7 @@ struct CommandPalette: View {
         })
         if let session {
             items.append(Item(id: "ctrlc", title: "Interrupt current command", subtitle: "Ctrl-C", symbol: "stop.circle", section: "Actions") { session.interrupt() })
-            items.append(Item(id: "clear", title: "Clear screen", subtitle: "clear", symbol: "eraser", section: "Actions") { session.run("clear") })
+            items.append(Item(id: "clear", title: "Clear screen", subtitle: "⌘⇧K", symbol: "eraser", section: "Actions") { session.clearScreen() })
             items.append(Item(id: "restart", title: "Restart shell in this tab", subtitle: nil, symbol: "arrow.clockwise", section: "Actions") { session.restart() })
             items.append(Item(id: "close", title: "Close tab", subtitle: "⌘W", symbol: "xmark", section: "Actions") { model.close(session) })
         }
@@ -38,14 +40,17 @@ struct CommandPalette: View {
             items.append(Item(id: "port\(port.port)", title: "Open localhost:\(port.port)", subtitle: port.hint, symbol: "safari", section: "Servers") { model.open(port.localURL, in: scene) })
         }
         for (index, tab) in model.sessions.sessions.enumerated() {
-            items.append(Item(id: "tab\(tab.id)", title: tab.title, subtitle: "⌘\(index + 1)", symbol: "rectangle.on.rectangle", section: "Tabs") {
+            items.append(Item(id: "tab\(tab.id)", title: tab.title, subtitle: index < 9 ? "⌘\(index + 1)" : nil, symbol: "rectangle.on.rectangle", section: "Tabs") {
                 scene.show(tab.id)
             })
         }
         if let session {
             for snippet in model.snippets.snippets {
                 items.append(Item(id: "snip\(snippet.id)", title: snippet.title, subtitle: snippet.command, symbol: "bolt", section: "Snippets") {
-                    session.send(text: snippet.command + (snippet.runImmediately ? "\r" : ""))
+                    session.paste(snippet.command)
+                    if snippet.runImmediately, !snippet.command.contains(where: \.isNewline) {
+                        session.send(text: "\r")
+                    }
                     scene.tab = .terminal
                 })
             }
@@ -56,6 +61,7 @@ struct CommandPalette: View {
         for tab in AppModel.Tab.allCases {
             items.append(Item(id: "go\(tab.rawValue)", title: "Go to \(tab.rawValue.capitalized)", subtitle: nil, symbol: "arrow.right.circle", section: "Navigate") { scene.tab = tab })
         }
+        items.append(Item(id: "guides", title: "Guides", subtitle: nil, symbol: "book", section: "Navigate") { scene.showGuides = true })
         return items
     }
 
@@ -76,8 +82,7 @@ struct CommandPalette: View {
                         Section(section) {
                             ForEach(entries) { item in
                                 Button {
-                                    dismiss()
-                                    item.action()
+                                    onSelect(item.action)
                                 } label: {
                                     Label {
                                         VStack(alignment: .leading, spacing: 1) {
@@ -96,6 +101,11 @@ struct CommandPalette: View {
                 }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Type a command, recipe or snippet")
+            .searchFocused($searchFocused)
+            .onSubmit(of: .search) {
+                if let item = filtered.first { onSelect(item.action) }
+            }
+            .task { searchFocused = true }
             .navigationTitle("Command Palette")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
