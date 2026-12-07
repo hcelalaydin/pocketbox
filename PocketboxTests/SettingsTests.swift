@@ -84,7 +84,7 @@ final class SettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testJournalMigratesAndExcludesItsDirectoryFromBackups() throws {
+    func testJournalMigratesAndExcludesItsDirectoryFromBackups() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -93,6 +93,7 @@ final class SettingsTests: XCTestCase {
         try JSONEncoder().encode([entry]).write(to: legacy)
 
         let journal = SessionJournal(storageDirectory: directory)
+        await journal.waitUntilLoaded()
         let file = AppPaths.journal(in: directory)
 
         XCTAssertEqual(journal.entries, [entry])
@@ -105,28 +106,74 @@ final class SettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testClearWaitsForQueuedWritesAndDeletesLegacyCopy() throws {
+    func testRecordingBeforeJournalLoadsKeepsNewAndPersistedHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try AppPaths.prepareJournal(in: directory)
+        let stored = (0..<2_000).map { index in
+            SessionJournal.Entry(date: Date(), kind: .sessionStarted, detail: "Shell \(index)")
+        }
+        try JSONEncoder().encode(stored).write(to: file)
+
+        let journal = SessionJournal(storageDirectory: directory)
+        journal.isEnabled = true
+        XCTAssertTrue(journal.isLoading)
+        journal.record(.serverStarted, "Started before loading finished")
+        await journal.waitUntilLoaded()
+
+        XCTAssertEqual(journal.entries.first?.detail, "Started before loading finished")
+        XCTAssertEqual(journal.entries.dropFirst(), stored.dropLast())
+        let reloaded = SessionJournal(storageDirectory: directory)
+        await reloaded.waitUntilLoaded()
+        XCTAssertEqual(reloaded.entries, journal.entries)
+    }
+
+    @MainActor
+    func testClearDuringInitialLoadDeletesSavedHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let legacy = AppPaths.legacyJournal(in: directory)
+        let entry = SessionJournal.Entry(date: Date(), kind: .sessionStarted, detail: "Saved shell")
+        try JSONEncoder().encode([entry]).write(to: legacy)
+
+        let journal = SessionJournal(storageDirectory: directory)
+        try await journal.clear()
+
+        XCTAssertFalse(journal.isLoading)
+        XCTAssertTrue(journal.entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: AppPaths.journal(in: directory).path))
+    }
+
+    @MainActor
+    func testClearWaitsForQueuedWritesAndDeletesLegacyCopy() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let journal = SessionJournal(storageDirectory: directory)
+        await journal.waitUntilLoaded()
+        try Data("[]".utf8).write(to: AppPaths.journal(in: directory))
         journal.isEnabled = true
         journal.record(.sessionStarted, "Before clear")
         try JSONEncoder().encode(journal.entries).write(to: AppPaths.legacyJournal(in: directory))
 
-        journal.clear()
+        try await journal.clear()
 
-        XCTAssertNil(journal.clearError)
         XCTAssertTrue(journal.entries.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: AppPaths.journal(in: directory).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: AppPaths.legacyJournal(in: directory).path))
-        XCTAssertTrue(SessionJournal(storageDirectory: directory).entries.isEmpty)
+        let cleared = SessionJournal(storageDirectory: directory)
+        await cleared.waitUntilLoaded()
+        XCTAssertTrue(cleared.entries.isEmpty)
 
         journal.record(.serverStarted, "After clear")
-        XCTAssertEqual(SessionJournal(storageDirectory: directory).entries.map(\.detail), ["After clear"])
+        let reloaded = SessionJournal(storageDirectory: directory)
+        await reloaded.waitUntilLoaded()
+        XCTAssertEqual(reloaded.entries.map(\.detail), ["After clear"])
     }
 
     @MainActor
-    func testClearFailureKeepsJournalEntries() throws {
+    func testClearFailureKeepsJournalEntriesAndAllowsRetry() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let journalDirectory = AppPaths.journal(in: directory).deletingLastPathComponent().path
         defer {
@@ -134,15 +181,27 @@ final class SettingsTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
         let journal = SessionJournal(storageDirectory: directory)
+        await journal.waitUntilLoaded()
         journal.isEnabled = true
         journal.record(.sessionStarted, "Shell")
-        XCTAssertEqual(SessionJournal(storageDirectory: directory).entries, journal.entries)
+        let reloaded = SessionJournal(storageDirectory: directory)
+        await reloaded.waitUntilLoaded()
+        XCTAssertEqual(reloaded.entries, journal.entries)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: journalDirectory)
 
-        journal.clear()
+        do {
+            try await journal.clear()
+            XCTFail("Expected clearing a read-only journal directory to throw")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileWriteNoPermission)
+        }
 
-        XCTAssertNotNil(journal.clearError)
         XCTAssertEqual(journal.entries.map(\.detail), ["Shell"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: AppPaths.journal(in: directory).path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: journalDirectory)
+        try await journal.clear()
+        XCTAssertTrue(journal.entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: AppPaths.journal(in: directory).path))
     }
 }

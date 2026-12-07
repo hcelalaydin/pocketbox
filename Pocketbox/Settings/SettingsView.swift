@@ -75,7 +75,7 @@ struct SettingsView: View {
                         ForEach(KeepAliveManager.AutoStop.allCases) { Text($0.label).tag($0) }
                     }
                     .disabled(!keepAlive.journalEnabled)
-                    NavigationLink("Open Journal") { journalDestination }
+                    NavigationLink("Open Journal") { JournalView() }
                     Toggle("Notifications", isOn: Binding(get: { notifier.enabled && notifier.systemPermissionGranted }, set: {
                         notifier.enabled = $0
                         if $0 { notifier.requestAuthorizationIfNeeded() }
@@ -130,18 +130,6 @@ struct SettingsView: View {
         .task(id: scenePhase) {
             if scenePhase == .active { await notifier.refreshSystemPermission() }
         }
-    }
-
-    private var journalDestination: some View {
-        let journal = model.journal
-        return JournalView()
-            .alert("Couldn’t Clear Journal", isPresented: Binding(get: { journal.clearError != nil }, set: {
-                if !$0 { journal.clearError = nil }
-            })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(journal.clearError ?? "")
-            }
     }
 }
 

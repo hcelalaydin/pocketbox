@@ -137,9 +137,11 @@ struct JournalView: View {
     @Environment(AppModel.self) private var model
     @State private var showMap = false
     @State private var confirmClear = false
+    @State private var clearError: String?
 
     var body: some View {
-        let entries = model.journal.entries
+        let journal = model.journal
+        let entries = journal.entries
         List {
             Section {
                 Toggle("Session Journal", isOn: Binding(get: { model.keepAlive.journalEnabled },
@@ -159,7 +161,9 @@ struct JournalView: View {
                 }
             }
             Section("History") {
-                if entries.isEmpty {
+                if journal.isLoading {
+                    ProgressView().accessibilityLabel("Loading journal")
+                } else if entries.isEmpty {
                     Text("Nothing recorded yet.").foregroundStyle(.secondary)
                 }
                 ForEach(entries.prefix(300)) { entry in
@@ -181,13 +185,28 @@ struct JournalView: View {
             ToolbarItemGroup {
                 Button { withAnimation { showMap.toggle() } } label: { Label("Map", systemImage: showMap ? "map.fill" : "map") }
                 Button(role: .destructive) { confirmClear = true } label: { Label("Clear", systemImage: "trash") }
-                    .disabled(entries.isEmpty)
+                    .disabled(entries.isEmpty || journal.isLoading || journal.isClearing)
             }
         }
         .confirmationDialog("Clear the journal?", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("Clear Journal", role: .destructive) { model.journal.clear() }
+            Button("Clear Journal", role: .destructive) {
+                Task {
+                    do {
+                        try await journal.clear()
+                    } catch {
+                        clearError = error.localizedDescription
+                    }
+                }
+            }
         } message: {
             Text("All \(entries.count) entries are deleted from this device.")
+        }
+        .alert("Couldn’t Clear Journal", isPresented: Binding(get: { clearError != nil }, set: {
+            if !$0 { clearError = nil }
+        })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(clearError ?? "")
         }
     }
 }

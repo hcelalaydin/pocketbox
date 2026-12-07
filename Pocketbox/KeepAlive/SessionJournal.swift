@@ -9,8 +9,8 @@ import OSLog
 /// Entries stay on this device, rounded to roughly 100 m.
 @Observable
 final class SessionJournal {
-    struct Entry: Codable, Identifiable, Hashable {
-        enum Kind: String, Codable {
+    nonisolated struct Entry: Codable, Identifiable, Hashable, Sendable {
+        enum Kind: String, Codable, Sendable {
             case sessionStarted, serverStarted, recipeRun, backgrounded, commandFinished
         }
         var id = UUID()
@@ -37,12 +37,14 @@ final class SessionJournal {
     }
 
     private(set) var entries: [Entry] = []
-    var clearError: String?
+    private(set) var isClearing = false
+    var isLoading: Bool { loadTask != nil }
     @ObservationIgnored var currentLocation: CLLocation?
     /// The journal is opt-in: nothing is recorded while it is off.
     @ObservationIgnored var isEnabled = false
     private let storageDirectory: URL
     private let limit = 2000
+    private var loadTask: Task<Void, Never>?
     /// One writer at a time, in order, so a cleared journal cannot be
     /// overwritten by an older save that finishes later.
     nonisolated private static let saveQueue = DispatchQueue(label: "pocketbox.journal.save", qos: .utility)
@@ -50,19 +52,22 @@ final class SessionJournal {
 
     init(storageDirectory: URL = AppPaths.support) {
         self.storageDirectory = storageDirectory
-        entries = Self.saveQueue.sync {
-            var url = AppPaths.journal(in: storageDirectory)
-            do {
-                url = try AppPaths.prepareJournal(in: storageDirectory)
-            } catch {
-                Self.logger.error("Could not prepare journal storage: \(error.localizedDescription)")
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    url = AppPaths.legacyJournal(in: storageDirectory)
+        loadTask = Task { [weak self] in
+            let stored: [Entry] = await withCheckedContinuation { continuation in
+                Self.saveQueue.async {
+                    continuation.resume(returning: Self.loadEntries(in: storageDirectory))
                 }
             }
-            guard let data = try? Data(contentsOf: url) else { return [] }
-            return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+            guard let self else { return }
+            let recordedDuringLoad = !entries.isEmpty
+            entries.append(contentsOf: stored.prefix(limit - entries.count))
+            loadTask = nil
+            if recordedDuringLoad { save() }
         }
+    }
+
+    func waitUntilLoaded() async {
+        await loadTask?.value
     }
 
     func record(_ kind: Entry.Kind, _ detail: String) {
@@ -75,24 +80,50 @@ final class SessionJournal {
         }
         entries.insert(entry, at: 0)
         if entries.count > limit { entries.removeLast(entries.count - limit) }
-        save()
+        if !isLoading && !isClearing { save() }
     }
 
-    func clear() {
-        do {
-            try Self.saveQueue.sync {
-                // Remove the legacy copy first so a failed clear leaves the current file intact.
-                try Self.removeIfPresent(AppPaths.legacyJournal(in: storageDirectory))
-                try Self.removeIfPresent(AppPaths.journal(in: storageDirectory))
+    func clear() async throws {
+        guard !isClearing else { return }
+        isClearing = true
+        await waitUntilLoaded()
+        let newestEntryBeforeClear = entries.first?.id
+        defer {
+            if let newest = entries.first, newest.id != newestEntryBeforeClear { save() }
+            isClearing = false
+        }
+
+        let directory = storageDirectory
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            Self.saveQueue.async {
+                continuation.resume(with: Result {
+                    // Remove the legacy copy first so a failed clear leaves the current file intact.
+                    try Self.removeIfPresent(AppPaths.legacyJournal(in: directory))
+                    try Self.removeIfPresent(AppPaths.journal(in: directory))
+                })
             }
-            entries.removeAll()
-            clearError = nil
-        } catch {
-            clearError = error.localizedDescription
+        }
+        // Records made during deletion are newer than the entries being cleared.
+        if let firstCleared = entries.firstIndex(where: { $0.id == newestEntryBeforeClear }) {
+            entries.removeSubrange(firstCleared...)
         }
     }
 
-    private static func removeIfPresent(_ url: URL) throws {
+    nonisolated private static func loadEntries(in directory: URL) -> [Entry] {
+        var url = AppPaths.journal(in: directory)
+        do {
+            url = try AppPaths.prepareJournal(in: directory)
+        } catch {
+            Self.logger.error("Could not prepare journal storage: \(error.localizedDescription)")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                url = AppPaths.legacyJournal(in: directory)
+            }
+        }
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+    }
+
+    nonisolated private static func removeIfPresent(_ url: URL) throws {
         do {
             try FileManager.default.removeItem(at: url)
         } catch CocoaError.fileNoSuchFile {
