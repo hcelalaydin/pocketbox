@@ -46,6 +46,28 @@ nonisolated struct ContainedFile: Sendable {
         try openDirectory(at: url)
     }
 
+    func renameEntry(_ name: String, to newName: String) throws {
+        guard Self.isValidName(name), Self.isValidName(newName) else { throw CocoaError(.fileWriteInvalidFileName) }
+        let directory = try openDirectory()
+        defer { close(directory) }
+        guard renameatx_np(directory, name, directory, newName, UInt32(RENAME_EXCL)) == 0 else {
+            throw Self.posixError()
+        }
+    }
+
+    func deleteEntry(_ name: String) throws {
+        guard Self.isValidName(name) else { throw CocoaError(.fileWriteInvalidFileName) }
+        let directory = try openDirectory()
+        defer { close(directory) }
+        var info = stat()
+        guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw Self.posixError() }
+        if (info.st_mode & S_IFMT) == S_IFDIR {
+            try FileManager.default.removeItem(at: url.appending(component: name))
+        } else {
+            guard unlinkat(directory, name, 0) == 0 else { throw Self.posixError() }
+        }
+    }
+
     func openParentDirectory() throws -> Int32 {
         guard url.path != root.path else { throw FilesDiskError.notRegularFile }
         return try openDirectory(at: url.deletingLastPathComponent())

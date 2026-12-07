@@ -98,29 +98,83 @@ nonisolated struct EditorFile: Sendable {
                         }
                     }
                     verified = true
-                    let temporary = ".pocketbox-\(UUID().uuidString).tmp"
-                    let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-                    guard fd >= 0 else { throw ContainedFile.posixError() }
-                    defer {
-                        close(fd)
-                        unlinkat(directory, temporary, 0)
+                    return try write(bytes, to: target.url, in: directory, mode: info.st_mode & 0o777) { temporary in
+                        try verifyCurrentFile(file, target: target.url, directory: directory, metadata: metadata)
+                        guard renameat(directory, temporary, directory, target.url.lastPathComponent) == 0 else {
+                            throw ContainedFile.posixError()
+                        }
                     }
-                    try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: bytes)
-                    guard fchmod(fd, info.st_mode & 0o777) == 0 else { throw ContainedFile.posixError() }
-                    let revision = try Revision(target: target.url, metadata: Metadata(ContainedFile.status(of: fd)), hash: SHA256.hash(data: bytes))
-
-                    // The guest can rename or replace the file while the temporary copy is written.
-                    let name = target.url.lastPathComponent
-                    var liveInfo = stat()
-                    guard (try? ContainedFile(file.url, in: file.root).url) == target.url,
-                          fstatat(directory, name, &liveInfo, AT_SYMLINK_NOFOLLOW) == 0,
-                          Metadata(liveInfo) == metadata else { throw Failure.changed }
-                    guard renameat(directory, temporary, directory, name) == 0 else { throw ContainedFile.posixError() }
-                    return Snapshot(bytes: bytes, revision: revision)
                 }
-            } catch where expected != nil && !verified {
+            } catch let error as POSIXError where !verified {
+                if expected == nil && error.code == .ENOENT { return try recreate(file, bytes: bytes) }
+                if expected != nil && (error.code == .ENOENT || error.code == .ELOOP) { throw Failure.changed }
+                throw error
+            } catch FilesDiskError.notRegularFile where expected != nil && !verified {
+                throw Failure.changed
+            } catch Failure.tooLarge where expected != nil && !verified {
                 throw Failure.changed
             }
+        }
+
+        private func recreate(_ file: EditorFile, bytes: Data) throws -> Snapshot {
+            let name = file.url.lastPathComponent
+            guard ContainedFile.isValidName(name) else { throw CocoaError(.fileWriteInvalidFileName) }
+            let folder = file.url.deletingLastPathComponent()
+            let parent = try ContainedFile(folder, in: file.root)
+            let directory = try parent.openDirectory()
+            defer { close(directory) }
+            return try write(bytes, to: parent.url.appending(component: name), in: directory, mode: 0o644) { temporary in
+                let liveParent = try ContainedFile(folder, in: file.root)
+                guard liveParent.url == parent.url else { throw Failure.changed }
+                let liveDirectory = try liveParent.openDirectory()
+                defer { close(liveDirectory) }
+                try verifyDirectory(directory, matches: liveDirectory)
+
+                // A dangling symlink or a new entry at this name blocks recreation.
+                guard renameatx_np(directory, temporary, directory, name, UInt32(RENAME_EXCL)) == 0 else {
+                    throw ContainedFile.posixError()
+                }
+            }
+        }
+
+        private func verifyCurrentFile(_ file: EditorFile, target: URL, directory: Int32, metadata: Metadata) throws {
+            // The guest can change the file or its parent while the temporary copy is written.
+            do {
+                let live = try ContainedFile(file.url, in: file.root)
+                guard live.url == target else { throw Failure.changed }
+                let liveDirectory = try live.openParentDirectory()
+                defer { close(liveDirectory) }
+                try verifyDirectory(directory, matches: liveDirectory)
+                var info = stat()
+                guard fstatat(directory, target.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    throw ContainedFile.posixError()
+                }
+                guard Metadata(info) == metadata else { throw Failure.changed }
+            } catch let error as POSIXError where error.code == .ENOENT || error.code == .ELOOP {
+                throw Failure.changed
+            }
+        }
+
+        private func verifyDirectory(_ directory: Int32, matches liveDirectory: Int32) throws {
+            let original = try ContainedFile.status(of: directory)
+            let live = try ContainedFile.status(of: liveDirectory)
+            guard original.st_dev == live.st_dev, original.st_ino == live.st_ino else { throw Failure.changed }
+        }
+
+        private func write(_ bytes: Data, to target: URL, in directory: Int32, mode: mode_t,
+                           install: (String) throws -> Void) throws -> Snapshot {
+            let temporary = ".pocketbox-\(UUID().uuidString).tmp"
+            let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw ContainedFile.posixError() }
+            defer {
+                close(fd)
+                unlinkat(directory, temporary, 0)
+            }
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: bytes)
+            guard fchmod(fd, mode) == 0 else { throw ContainedFile.posixError() }
+            let revision = try Revision(target: target, metadata: Metadata(ContainedFile.status(of: fd)), hash: SHA256.hash(data: bytes))
+            try install(temporary)
+            return Snapshot(bytes: bytes, revision: revision)
         }
     }
 }

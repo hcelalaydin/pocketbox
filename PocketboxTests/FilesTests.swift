@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Pocketbox
@@ -10,14 +11,15 @@ final class FilesTests: XCTestCase {
         return url
     }
 
-    func testRegularFileReplacedByLinkIsRejected() throws {
+    func testRegularFileReplacedByLinkIsRejected() async throws {
         let root = try temporaryRoot()
         let outside = try temporaryRoot().appending(component: "private.txt")
         try Data("private".utf8).write(to: outside)
         let url = root.appending(component: "notes.txt")
         try Data("notes".utf8).write(to: url)
         let file = EditorFile(url: url, root: root)
-        XCTAssertEqual(try file.load().bytes, Data("notes".utf8))
+        let snapshot = try file.load()
+        XCTAssertEqual(snapshot.bytes, Data("notes".utf8))
 
         try FileManager.default.removeItem(at: url)
         try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
@@ -25,6 +27,11 @@ final class FilesTests: XCTestCase {
             guard case FilesDiskError.outsideRoot = error else { return XCTFail("Unexpected error \(error)") }
         }
         XCTAssertThrowsError(try FilesTransfer.prepare(url, in: root))
+        do {
+            _ = try await file.save(Data("draft".utf8), basedOn: snapshot)
+            XCTFail("Expected an outside-root error")
+        } catch FilesDiskError.outsideRoot {}
+        XCTAssertEqual(try Data(contentsOf: outside), Data("private".utf8))
     }
 
     func testInsideLinkAndLinkedParentAreCheckedAtOpen() throws {
@@ -142,6 +149,103 @@ final class FilesTests: XCTestCase {
             _ = try await file.save(Data("stale".utf8), basedOn: saved)
             XCTFail("Expected a conflict for the replacement inode")
         } catch EditorFile.Failure.changed {}
+    }
+
+    func testOverwriteRecreatesMovedAndDeletedFile() async throws {
+        let root = try temporaryRoot()
+        let folder = root.appending(component: "folder", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let url = folder.appending(component: "notes.txt")
+        let moved = folder.appending(component: "moved.txt")
+        let original = Data("original".utf8)
+        try original.write(to: url)
+        let file = EditorFile(url: url, root: root)
+        try FileManager.default.moveItem(at: url, to: moved)
+
+        let firstDraft = Data("first draft".utf8)
+        let recreated = try await file.save(firstDraft, basedOn: nil)
+        XCTAssertEqual(recreated.bytes, firstDraft)
+        XCTAssertEqual(try file.load(), recreated)
+        XCTAssertEqual(try Data(contentsOf: moved), original)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o644)
+
+        try FileManager.default.removeItem(at: url)
+        let secondDraft = Data("second draft".utf8)
+        let restored = try await file.save(secondDraft, basedOn: nil)
+        XCTAssertEqual(restored.bytes, secondDraft)
+        XCTAssertEqual(try file.load(), restored)
+    }
+
+    func testOverwriteLeavesDanglingSymlinkInPlace() async throws {
+        let root = try temporaryRoot()
+        let url = root.appending(component: "notes.txt")
+        let missing = root.appending(component: "missing.txt")
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: missing)
+        do {
+            _ = try await EditorFile(url: url, root: root).save(Data("draft".utf8), basedOn: nil)
+            XCTFail("Expected the existing link to block recreation")
+        } catch let error as POSIXError where error.code == .EEXIST {}
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: url.path), missing.path)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["notes.txt"])
+    }
+
+    func testOverwriteRejectsMissingFileInExternalFolder() async throws {
+        let root = try temporaryRoot()
+        let outside = try temporaryRoot()
+        let folder = root.appending(component: "folder", directoryHint: .isDirectory)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: outside)
+        let url = folder.appending(component: "notes.txt")
+        do {
+            _ = try await EditorFile(url: url, root: root).save(Data("draft".utf8), basedOn: nil)
+            XCTFail("Expected an outside-root error for the parent folder")
+        } catch FilesDiskError.outsideRoot {}
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
+    }
+
+    func testSaveReportsPermissionError() async throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses file permissions")
+        let root = try temporaryRoot()
+        let url = root.appending(component: "notes.txt")
+        try Data("original".utf8).write(to: url)
+        let file = EditorFile(url: url, root: root)
+        let snapshot = try file.load()
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+
+        do {
+            _ = try await file.save(Data("draft".utf8), basedOn: snapshot)
+            XCTFail("Expected a permission error")
+        } catch let error as POSIXError where error.code == .EACCES {}
+    }
+
+    func testRenameAndDeleteOperateOnBrokenAndExternalLinks() throws {
+        let root = try temporaryRoot()
+        let outside = try temporaryRoot()
+        let privateFile = outside.appending(component: "private.txt")
+        let original = Data("private".utf8)
+        try original.write(to: privateFile)
+        let folder = try ContainedFile(root, in: root)
+        let link = root.appending(component: "link")
+        let renamed = root.appending(component: "renamed")
+
+        for destination in [root.appending(component: "missing"), outside] {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: destination)
+            try folder.renameEntry("link", to: "renamed")
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: renamed.path), destination.path)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["renamed"])
+            try folder.deleteEntry("renamed")
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        }
+        XCTAssertEqual(try Data(contentsOf: privateFile), original)
+    }
+
+    func testDeleteEntryRemovesNonemptyDirectory() throws {
+        let root = try temporaryRoot()
+        let folder = root.appending(component: "folder", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data().write(to: folder.appending(component: "file"))
+        try ContainedFile(root, in: root).deleteEntry("folder")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     }
 
     func testPreparedFilesUseIndependentDirectoriesAndCleanUp() throws {

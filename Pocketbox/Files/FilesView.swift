@@ -524,12 +524,7 @@ struct FolderView<Header: View>: View {
         let name = newName.trimmingCharacters(in: .whitespaces)
         guard ContainedFile.isValidName(name) else { errorMessage = "Names cannot be empty or contain /."; return }
         do {
-            _ = try ContainedFile(entry.url, in: accessRoot)
-            let directory = try ContainedFile(folder, in: accessRoot).openDirectory()
-            defer { close(directory) }
-            guard renameatx_np(directory, entry.name, directory, name, UInt32(RENAME_EXCL)) == 0 else {
-                throw ContainedFile.posixError()
-            }
+            try ContainedFile(folder, in: accessRoot).renameEntry(entry.name, to: name)
             reload()
         } catch { errorMessage = error.localizedDescription }
     }
@@ -551,15 +546,7 @@ struct FolderView<Header: View>: View {
     private func deleteItem() {
         guard let entry = deleting else { return }
         do {
-            _ = try ContainedFile(entry.url, in: accessRoot)
-            let parent = try ContainedFile(folder, in: accessRoot)
-            let directory = try parent.openDirectory()
-            defer { close(directory) }
-            if entry.isDirectory {
-                try FileManager.default.removeItem(at: parent.url.appending(component: entry.name))
-            } else {
-                guard unlinkat(directory, entry.name, 0) == 0 else { throw ContainedFile.posixError() }
-            }
+            try ContainedFile(folder, in: accessRoot).deleteEntry(entry.name)
             reload()
         } catch { errorMessage = error.localizedDescription }
     }
