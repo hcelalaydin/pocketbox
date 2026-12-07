@@ -4,17 +4,41 @@ import MapKit
 
 /// Running guest processes, refreshed every two seconds. Swipe to stop one.
 struct ProcessListView: View {
-    @Environment(AppModel.self) private var model
     @State private var processes: [Row] = []
     @State private var confirmKill: Row?
+    @State private var refreshToken = 0
 
-    struct Row: Identifiable, Hashable {
+    nonisolated struct Row: Identifiable, Hashable, Sendable {
         let pid: Int
         let parent: Int
         let name: String
         let zombie: Bool
         let depth: Int
         var id: Int { pid }
+
+        static func organized(_ rows: [Row]) -> [Row] {
+            let sorted = rows.sorted { $0.pid < $1.pid }
+            let children = Dictionary(grouping: sorted, by: \.parent)
+            let pids = Set(sorted.map(\.pid))
+            var visited = Set<Int>()
+            var ordered: [Row] = []
+
+            func visit(_ root: Row) {
+                var stack = [(row: root, depth: 0)]
+                while let (row, depth) = stack.popLast() {
+                    guard visited.insert(row.pid).inserted else { continue }
+                    ordered.append(Row(pid: row.pid, parent: row.parent, name: row.name, zombie: row.zombie, depth: depth))
+                    for child in (children[row.pid] ?? []).reversed() {
+                        stack.append((child, depth + 1))
+                    }
+                }
+            }
+
+            for root in sorted where !pids.contains(root.parent) { visit(root) }
+            // A snapshot can also contain a disconnected group or a cycle.
+            for row in sorted where !visited.contains(row.pid) { visit(row) }
+            return ordered
+        }
     }
 
     var body: some View {
@@ -33,15 +57,15 @@ struct ProcessListView: View {
                     }
                     .swipeActions {
                         if process.pid > 1 {
-                            Button("Stop") { _ = PBRuntime.shared().sendSignal(15, toPid: Int32(process.pid)); reload() }
+                            Button("Stop") { signal(15, process: process) }
                                 .tint(.orange)
                             Button("Kill", role: .destructive) { confirmKill = process }
                         }
                     }
                     .contextMenu {
                         if process.pid > 1 {
-                            Button { _ = PBRuntime.shared().sendSignal(15, toPid: Int32(process.pid)) } label: { Label("Stop (SIGTERM)", systemImage: "stop") }
-                            Button { _ = PBRuntime.shared().sendSignal(2, toPid: Int32(process.pid)) } label: { Label("Interrupt (SIGINT)", systemImage: "hand.raised") }
+                            Button { signal(15, process: process) } label: { Label("Stop (SIGTERM)", systemImage: "stop") }
+                            Button { signal(2, process: process) } label: { Label("Interrupt (SIGINT)", systemImage: "hand.raised") }
                             Button(role: .destructive) { confirmKill = process } label: { Label("Kill (SIGKILL)", systemImage: "xmark.octagon") }
                         }
                     }
@@ -51,41 +75,34 @@ struct ProcessListView: View {
             }
         }
         .navigationTitle("Processes (\(processes.count))")
-        .task {
+        .task(id: refreshToken) {
             while !Task.isCancelled {
-                reload()
+                let rows = await Task.detached(priority: .utility) {
+                    Row.organized(PBRuntime.shared().processes().map {
+                        Row(pid: Int($0.pid), parent: Int($0.parentPid), name: $0.name, zombie: $0.zombie, depth: 0)
+                    })
+                }.value
+                guard !Task.isCancelled else { return }
+                processes = rows
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        .confirmationDialog("Kill \(confirmKill?.name ?? "")?", isPresented: Binding(get: { confirmKill != nil }, set: { if !$0 { confirmKill = nil } }), titleVisibility: .visible) {
-            Button("Kill", role: .destructive) {
-                if let process = confirmKill { _ = PBRuntime.shared().sendSignal(9, toPid: Int32(process.pid)) }
-                confirmKill = nil
-                reload()
-            }
-        } message: {
+        .confirmationDialog("Kill \(confirmKill?.name ?? "")?", isPresented: Binding(get: { confirmKill != nil }, set: { if !$0 { confirmKill = nil } }), titleVisibility: .visible, presenting: confirmKill) { process in
+            Button("Kill", role: .destructive) { signal(9, process: process) }
+        } message: { _ in
             Text("Unsaved work in this program is lost.")
         }
     }
 
-    private func reload() {
-        let raw = PBRuntime.shared().processes().map { (Int($0.pid), Int($0.parentPid), $0.name, $0.zombie) }
-        var children: [Int: [(Int, Int, String, Bool)]] = [:]
-        for item in raw { children[item.1, default: []].append(item) }
-        var rows: [Row] = []
-        let pids = Set(raw.map(\.0))
-        func visit(_ parent: Int, depth: Int) {
-            for item in (children[parent] ?? []).sorted(by: { $0.0 < $1.0 }) {
-                rows.append(Row(pid: item.0, parent: item.1, name: item.2, zombie: item.3, depth: depth))
-                visit(item.0, depth: depth + 1)
+    private func signal(_ number: Int32, process: Row) {
+        Task {
+            let sent = await Task.detached(priority: .userInitiated) {
+                PBRuntime.shared().sendSignal(number, toPid: Int32(process.pid))
+            }.value
+            if sent {
+                refreshToken += 1
             }
         }
-        // Roots: processes whose parent is not in the list.
-        for item in raw.sorted(by: { $0.0 < $1.0 }) where !pids.contains(item.1) {
-            rows.append(Row(pid: item.0, parent: item.1, name: item.2, zombie: item.3, depth: 0))
-            visit(item.0, depth: 1)
-        }
-        processes = rows
     }
 }
 
@@ -103,11 +120,12 @@ struct ConsoleLogView: View {
         }
         .navigationTitle("System Console")
         .toolbar {
-            ToolbarItem { ShareLink(item: text) }
+            ToolbarItem { ShareLink(item: text).disabled(text.isEmpty) }
         }
         .task {
             while !Task.isCancelled {
-                text = PBRuntime.shared().consoleLog
+                let latest = PBRuntime.shared().consoleLog
+                if latest != text { text = latest }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -179,10 +197,22 @@ struct SnapshotsView: View {
     @Environment(AppModel.self) private var model
     @State private var files: [URL] = []
     @State private var working: String?
-    @State private var progress: Double = 0
+    @State private var progress: Double?
     @State private var error: String?
     @State private var importing = false
-    @State private var restoreCandidate: URL?
+    @State private var pendingAction: SnapshotAction?
+
+    private enum SnapshotAction {
+        case restore(URL)
+        case delete(URL)
+
+        var title: String {
+            switch self {
+            case .restore: "Restore this snapshot?"
+            case .delete: "Delete this snapshot?"
+            }
+        }
+    }
 
     var body: some View {
         List {
@@ -194,7 +224,11 @@ struct SnapshotsView: View {
                 if let working {
                     VStack(alignment: .leading) {
                         Text(working).font(.footnote)
-                        ProgressView(value: progress)
+                        if let progress {
+                            ProgressView(value: progress)
+                        } else {
+                            ProgressView()
+                        }
                     }
                 }
             } footer: {
@@ -203,96 +237,160 @@ struct SnapshotsView: View {
             Section("Saved snapshots") {
                 if files.isEmpty { Text("No snapshots yet.").foregroundStyle(.secondary) }
                 ForEach(files, id: \.self) { url in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(url.deletingPathExtension().deletingPathExtension().lastPathComponent)
-                            Text(Formatting.fileSize(Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                            .buttonStyle(.borderless)
-                    }
-                    .swipeActions {
-                        Button("Delete", role: .destructive) { try? FileManager.default.removeItem(at: url); reload() }
-                        Button("Restore") { restoreCandidate = url }.tint(.blue)
-                    }
+                    snapshotRow(url)
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { SystemChangeBanner().padding(.horizontal) }
         .navigationTitle("Snapshots")
         .onAppear(perform: reload)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.gzip, .data]) { result in
-            if case .success(let url) = result { importSnapshot(url) }
+            switch result {
+            case .success(let url): importSnapshot(url)
+            case .failure(let failure): error = failure.localizedDescription
+            }
         }
         .alert("Snapshot failed", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(error ?? "") }
-        .confirmationDialog("Restore this snapshot?", isPresented: Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } }), titleVisibility: .visible) {
-            Button("Restore on Next Launch", role: .destructive) { if let url = restoreCandidate { scheduleRestore(url) } }
-        } message: {
-            Text("The current Linux system is replaced when Pocketbox starts again. Your projects are not touched.")
+        .confirmationDialog(pendingAction?.title ?? "",
+                            isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }),
+                            titleVisibility: .visible, presenting: pendingAction) { action in
+            switch action {
+            case .restore(let url):
+                Button("Restore on Next Launch", role: .destructive) { model.environment.scheduleRestore(url) }
+            case .delete(let url):
+                Button("Delete Snapshot", role: .destructive) { deleteSnapshot(url) }
+            }
+        } message: { action in
+            switch action {
+            case .restore:
+                Text("Pocketbox will replace the Linux system on next launch and keep your projects.")
+            case .delete(let url):
+                Text(isScheduledForRestore(url)
+                     ? "This will permanently delete the backup and cancel its scheduled restore."
+                     : "This will permanently delete the backup.")
+            }
+        }
+    }
+
+    private func snapshotRow(_ url: URL) -> some View {
+        let name = url.deletingPathExtension().deletingPathExtension().lastPathComponent
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return Menu {
+            Button { pendingAction = .restore(url) } label: { Label("Restore", systemImage: "arrow.counterclockwise") }
+            ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
+            Button(role: .destructive) { pendingAction = .delete(url) } label: { Label("Delete", systemImage: "trash") }
+        } label: {
+            HStack {
+                VStack(alignment: .leading) {
+                    Text(name)
+                    Text(Formatting.fileSize(Int64(size))).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "ellipsis.circle").foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .swipeActions(allowsFullSwipe: false) {
+            Button("Delete", role: .destructive) { pendingAction = .delete(url) }
+            Button("Restore") { pendingAction = .restore(url) }.tint(.blue)
         }
     }
 
     private func reload() {
-        files = ((try? FileManager.default.contentsOfDirectory(at: AppPaths.snapshots, includingPropertiesForKeys: [.creationDateKey])) ?? [])
+        files = ((try? FileManager.default.contentsOfDirectory(at: AppPaths.snapshots,
+                                                             includingPropertiesForKeys: [.fileSizeKey])) ?? [])
             .filter { $0.lastPathComponent.hasSuffix(".tar.gz") }
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
     private func createSnapshot() {
-        let name = "pocketbox-" + Date().formatted(.iso8601.year().month().day().dateSeparator(.dash).time(includingFractionalSeconds: false).timeSeparator(.omitted)) + ".tar.gz"
-        let target = AppPaths.snapshots.appending(path: name.replacingOccurrences(of: ":", with: ""))
-        working = "Creating snapshot"
+        let title = "Creating snapshot"
         progress = 0
-        Task.detached(priority: .userInitiated) {
-            do {
-                try PBRuntime.shared().exportRootDirectory(AppPaths.defaultRoot, toArchive: target) { fraction, _ in
-                    Task { @MainActor in progress = fraction }
+        runSnapshotOperation(title) {
+            try SnapshotArchive.create { fraction in
+                Task { @MainActor in
+                    if working == title { progress = fraction }
                 }
-                await MainActor.run { working = nil; reload() }
-            } catch {
-                await MainActor.run { working = nil; self.error = error.localizedDescription }
             }
         }
     }
 
     private func importSnapshot(_ url: URL) {
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let target = AppPaths.snapshots.appending(path: url.lastPathComponent.hasSuffix(".tar.gz") ? url.lastPathComponent : url.lastPathComponent + ".tar.gz")
+        progress = nil
+        runSnapshotOperation("Importing snapshot") {
+            try SnapshotArchive.importFile(url)
+        }
+    }
+
+    private func runSnapshotOperation(_ title: String, operation: @escaping @Sendable () throws -> Void) {
+        working = title
+        Task {
+            defer { working = nil }
+            do {
+                try await Task.detached(priority: .userInitiated, operation: operation).value
+                reload()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func isScheduledForRestore(_ url: URL) -> Bool {
+        guard case .restore(let name) = model.environment.pendingSystemChange else { return false }
+        return name == url.lastPathComponent
+    }
+
+    private func deleteSnapshot(_ url: URL) {
         do {
-            if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-            try FileManager.default.copyItem(at: url, to: target)
+            try FileManager.default.removeItem(at: url)
+            if isScheduledForRestore(url) { model.environment.cancelPendingSystemChange() }
             reload()
         } catch {
             self.error = error.localizedDescription
         }
     }
-
-    private func scheduleRestore(_ url: URL) {
-        UserDefaults.standard.set(url.lastPathComponent, forKey: SnapshotRestore.key)
-        model.showToast("Close Pocketbox from the app switcher and open it again to restore.", symbol: "arrow.counterclockwise")
-    }
 }
 
-/// Applies a pending snapshot restore before Linux boots.
-nonisolated enum SnapshotRestore {
-    static let key = "pocketbox.restoreSnapshot"
+struct SystemChangeBanner: View {
+    @Environment(AppModel.self) private var model
 
-    /// Returns an error message if the restore failed (the old system stays).
-    static func applyIfPending() -> String? {
-        guard let name = UserDefaults.standard.string(forKey: key) else { return nil }
-        UserDefaults.standard.removeObject(forKey: key)
-        let archive = AppPaths.snapshots.appending(path: name)
-        guard FileManager.default.fileExists(atPath: archive.path) else { return "The snapshot \(name) was not found." }
-        do {
-            // Imports into a staging folder first; the old system is only replaced on success.
-            try PBRuntime.shared().importRootArchive(archive, toDirectory: AppPaths.defaultRoot, progress: nil)
-            return nil
-        } catch {
-            return "Restoring \(name) failed: \(error.localizedDescription)"
+    var body: some View {
+        VStack(spacing: 8) {
+            if let change = model.environment.pendingSystemChange {
+                switch change {
+                case .reset:
+                    banner("Linux reset scheduled",
+                           message: "Quit Pocketbox from the app switcher, then reopen it to reset Linux.", action: "Cancel") {
+                        model.environment.cancelPendingSystemChange()
+                    }
+                case .restore(let name):
+                    banner("Snapshot restore scheduled",
+                           message: "Quit Pocketbox from the app switcher, then reopen it to restore \(name).", action: "Cancel") {
+                        model.environment.cancelPendingSystemChange()
+                    }
+                }
+            }
+            if let message = model.environment.restoreErrorMessage {
+                banner("Snapshot restore failed", message: message, action: "Dismiss") {
+                    model.environment.restoreErrorMessage = nil
+                }
+            }
         }
+    }
+
+    private func banner(_ title: String, message: String, action: String, perform: @escaping () -> Void) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(title, systemImage: "exclamationmark.triangle").font(.subheadline.weight(.semibold))
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(action, action: perform).buttonStyle(.bordered)
+        }
+        .padding(12)
+        .background(.regularMaterial, in: .rect(cornerRadius: 12))
     }
 }

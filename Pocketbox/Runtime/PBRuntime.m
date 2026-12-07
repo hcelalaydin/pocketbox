@@ -26,6 +26,7 @@
 
 #include <resolv.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -43,6 +44,7 @@
 #include "kernel/fs.h"
 #include "fs/dyndev.h"
 #include "fs/devices.h"
+#include "fs/fake-db.h"
 #include "fs/path.h"
 #include "fs/tty.h"
 #include "fs/fd.h"
@@ -90,6 +92,7 @@ static NSURL *FatalMessageURL(void) {
 @interface PBRuntime ()
 @property (readwrite) BOOL booted;
 @property (readwrite, nullable) NSDate *bootDate;
+@property (copy, nullable) NSString *mountedRootPath;
 @property (nonatomic) dispatch_queue_t kernelQueue;
 @property (nonatomic) dispatch_queue_t ioQueue;
 @property (nonatomic) NSMapTable<NSNumber *, PBTerminalChannel *> *channelsByPid;
@@ -396,52 +399,278 @@ static void pb_progress_trampoline(void *cookie, double progress, const char *me
 
 #pragma mark Root filesystems
 
+static NSURL *PBRootSwapJournal(NSURL *root) {
+    return [root.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:[@".swap-" stringByAppendingString:root.lastPathComponent]];
+}
+
+static NSURL *PBRootSwapDirectory(NSURL *root, NSString *prefix, NSUUID *identifier) {
+    return [root.URLByDeletingLastPathComponent URLByAppendingPathComponent:
+            [prefix stringByAppendingString:identifier.UUIDString] isDirectory:YES];
+}
+
+static NSUUID *PBReadRootSwap(NSURL *journal, NSError **error) {
+    NSString *value = [NSString stringWithContentsOfURL:journal encoding:NSUTF8StringEncoding error:error];
+    if (!value)
+        return nil;
+    NSUUID *identifier = [[NSUUID alloc] initWithUUIDString:value];
+    if (!identifier && error)
+        *error = PBError(PBRuntimeErrorImportFailed, @"Could not read the Linux system replacement record.");
+    return identifier;
+}
+
+static void PBRemoveRootArtifact(NSURL *url) {
+    NSError *error = nil;
+    if ([NSFileManager.defaultManager fileExistsAtPath:url.path] &&
+        ![NSFileManager.defaultManager removeItemAtURL:url error:&error])
+        NSLog(@"Pocketbox: could not remove %@: %@", url.lastPathComponent, error);
+}
+
+static BOOL PBIsPreviousRoot(NSURL *url) {
+    BOOL isDirectory = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:[url URLByAppendingPathComponent:@"meta.db"].path isDirectory:&isDirectory] &&
+        !isDirectory &&
+        [NSFileManager.defaultManager fileExistsAtPath:[url URLByAppendingPathComponent:@"data"].path isDirectory:&isDirectory] &&
+        isDirectory;
+}
+
+- (BOOL)recoverRootDirectory:(NSURL *)directory error:(NSError **)error {
+    if ([self.mountedRootPath isEqualToString:directory.path.stringByStandardizingPath]) {
+        if (error)
+            *error = PBError(PBRuntimeErrorBootFailed, @"Close and reopen Pocketbox to restart Linux.");
+        return NO;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *parent = directory.URLByDeletingLastPathComponent;
+    if (![fm createDirectoryAtURL:parent withIntermediateDirectories:YES attributes:nil error:error])
+        return NO;
+
+    NSURL *journal = PBRootSwapJournal(directory);
+    if ([fm fileExistsAtPath:journal.path]) {
+        NSUUID *identifier = PBReadRootSwap(journal, error);
+        if (!identifier)
+            return NO;
+        NSURL *previous = PBRootSwapDirectory(directory, @".previous-", identifier);
+        NSURL *staging = PBRootSwapDirectory(directory, @".import-", identifier);
+        if ([fm fileExistsAtPath:previous.path]) {
+            // Move the interrupted replacement aside before restoring the old
+            // root so a second interruption is recoverable.
+            if ([fm fileExistsAtPath:directory.path] &&
+                ![fm moveItemAtURL:directory toURL:staging error:error])
+                return NO;
+            if (![fm moveItemAtURL:previous toURL:directory error:error])
+                return NO;
+        }
+        if (![fm removeItemAtURL:journal error:error])
+            return NO;
+    }
+
+    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:parent
+                                includingPropertiesForKeys:@[NSURLCreationDateKey] options:0 error:error];
+    if (!entries)
+        return NO;
+
+    // Earlier versions could leave an unrecorded backup between the two
+    // renames. If the live root is missing, recover the latest usable backup.
+    if (![fm fileExistsAtPath:directory.path]) {
+        NSURL *latest = nil;
+        NSDate *latestDate = NSDate.distantPast;
+        BOOL foundPrevious = NO;
+        for (NSURL *entry in entries) {
+            if (![entry.lastPathComponent hasPrefix:@".previous-"] ||
+                ![[NSUUID alloc] initWithUUIDString:[entry.lastPathComponent substringFromIndex:@".previous-".length]])
+                continue;
+            foundPrevious = YES;
+            if (!PBIsPreviousRoot(entry))
+                continue;
+            NSDate *created = nil;
+            [entry getResourceValue:&created forKey:NSURLCreationDateKey error:nil];
+            if (!latest || [created compare:latestDate] == NSOrderedDescending) {
+                latest = entry;
+                latestDate = created ?: NSDate.distantPast;
+            }
+        }
+        if (foundPrevious && !latest) {
+            if (error)
+                *error = PBError(PBRuntimeErrorImportFailed, @"Could not recover the previous Linux system.");
+            return NO;
+        }
+        if (latest && ![fm moveItemAtURL:latest toURL:directory error:error])
+            return NO;
+    }
+
+    for (NSURL *entry in entries) {
+        if ([entry.lastPathComponent hasPrefix:@".import-"] &&
+            [[NSUUID alloc] initWithUUIDString:[entry.lastPathComponent substringFromIndex:@".import-".length]])
+            PBRemoveRootArtifact(entry);
+    }
+    return YES;
+}
+
+static NSError *PBCommitRootSwap(NSURL *directory, NSURL **obsoleteRoot) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *journal = PBRootSwapJournal(directory);
+    if (![fm fileExistsAtPath:journal.path])
+        return nil;
+    NSError *error = nil;
+    NSUUID *identifier = PBReadRootSwap(journal, &error);
+    if (identifier) {
+        NSURL *previous = PBRootSwapDirectory(directory, @".previous-", identifier);
+        NSURL *staging = PBRootSwapDirectory(directory, @".import-", identifier);
+        // This rename commits the replacement atomically before deleting
+        // any of the old root. Recovery treats staging as disposable.
+        if (![fm fileExistsAtPath:previous.path] || [fm moveItemAtURL:previous toURL:staging error:&error]) {
+            PBRemoveRootArtifact(journal);
+            *obsoleteRoot = staging;
+            return nil;
+        }
+    }
+    NSLog(@"Pocketbox: could not finish Linux system replacement: %@", error);
+    return PBError(PBRuntimeErrorBootFailed, @"Could not finish replacing Linux. Close and reopen Pocketbox to recover.");
+}
+
+static BOOL PBReadGuestMode(sqlite3_stmt *query, NSString *path, uint32_t *mode) {
+    sqlite3_reset(query);
+    if (sqlite3_bind_blob(query, 1, path.UTF8String, (int)[path lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+                          SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_step(query) != SQLITE_ROW ||
+        sqlite3_column_bytes(query, 0) != sizeof(struct ish_stat))
+        return NO;
+    struct ish_stat stat;
+    memcpy(&stat, sqlite3_column_blob(query, 0), sizeof(stat));
+    *mode = stat.mode;
+    return YES;
+}
+
+static BOOL PBStagedRootHasInit(NSURL *directory) {
+    // Fakefs stores guest symlinks as regular host files containing the target.
+    // Use its metadata and resolve absolute targets inside the staged guest.
+    NSURL *dbURL = [directory URLByAppendingPathComponent:@"meta.db"];
+    NSURL *data = [directory URLByAppendingPathComponent:@"data" isDirectory:YES];
+    sqlite3 *db = NULL;
+    sqlite3_stmt *query = NULL;
+    BOOL valid = NO;
+    if (sqlite3_open_v2(dbURL.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "select stat from paths join stats using (inode) where path = ?",
+                           -1, &query, NULL) == SQLITE_OK) {
+        NSMutableArray<NSString *> *remaining = [@[@"sbin", @"init"] mutableCopy];
+        NSMutableArray<NSString *> *resolved = [NSMutableArray new];
+        unsigned links = 0;
+        while (remaining.count > 0) {
+            NSString *component = remaining.firstObject;
+            [remaining removeObjectAtIndex:0];
+            if (component.length == 0 || [component isEqualToString:@"."])
+                continue;
+            if ([component isEqualToString:@".."]) {
+                [resolved removeLastObject];
+                continue;
+            }
+            [resolved addObject:component];
+            NSString *path = [@"/" stringByAppendingString:[resolved componentsJoinedByString:@"/"]];
+            uint32_t mode;
+            if ([path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= MAX_PATH || !PBReadGuestMode(query, path, &mode))
+                break;
+            if (S_ISDIR(mode))
+                continue;
+            NSURL *file = [data URLByAppendingPathComponent:[path substringFromIndex:1]];
+            struct stat hostStat;
+            if (lstat(file.fileSystemRepresentation, &hostStat) != 0 || !S_ISREG(hostStat.st_mode) || hostStat.st_size == 0)
+                break;
+            if (S_ISLNK(mode)) {
+                if (++links > 40 || hostStat.st_size >= MAX_PATH)
+                    break;
+                NSData *targetBytes = [NSData dataWithContentsOfURL:file options:0 error:nil];
+                if (!targetBytes.length || memchr(targetBytes.bytes, '\0', targetBytes.length))
+                    break;
+                NSString *target = [[NSString alloc] initWithData:targetBytes encoding:NSUTF8StringEncoding];
+                if (!target.length)
+                    break;
+                [resolved removeLastObject];
+                if ([target hasPrefix:@"/"])
+                    [resolved removeAllObjects];
+                NSArray<NSString *> *components = [target componentsSeparatedByString:@"/"];
+                [remaining insertObjects:components atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, components.count)]];
+                continue;
+            }
+            valid = remaining.count == 0 && S_ISREG(mode) && (mode & 0111) != 0;
+            break;
+        }
+    }
+    sqlite3_finalize(query);
+    sqlite3_close(db);
+    return valid;
+}
+
 - (BOOL)importRootArchive:(NSURL *)archive toDirectory:(NSURL *)directory
                  progress:(void (^)(double, NSString *))progress error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *staging = [directory.URLByDeletingLastPathComponent
-                      URLByAppendingPathComponent:[NSString stringWithFormat:@".import-%@", NSUUID.UUID.UUIDString]];
-    [fm createDirectoryAtURL:staging.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *journal = PBRootSwapJournal(directory);
+    if ([self.mountedRootPath isEqualToString:directory.path.stringByStandardizingPath] || [fm fileExistsAtPath:journal.path]) {
+        if (error)
+            *error = PBError(PBRuntimeErrorImportFailed, @"Close and reopen Pocketbox before replacing the Linux system.");
+        return NO;
+    }
+    NSUUID *identifier = NSUUID.UUID;
+    NSURL *staging = PBRootSwapDirectory(directory, @".import-", identifier);
+    NSURL *previous = PBRootSwapDirectory(directory, @".previous-", identifier);
+    if (![fm createDirectoryAtURL:staging.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:error])
+        return NO;
     struct fakefsify_error err = {0};
     struct progress p = {.cookie = (__bridge void *) progress, .callback = pb_progress_trampoline};
     if (!fakefs_import(archive.fileSystemRepresentation, staging.fileSystemRepresentation, &err, p)) {
-        NSString *message = err.message ? [NSString stringWithUTF8String:err.message] : @"unknown error";
+        NSString *message = (err.message ? [NSString stringWithUTF8String:err.message] : nil) ?: @"unknown error";
         free(err.message);
-        [fm removeItemAtURL:staging error:nil];
+        PBRemoveRootArtifact(staging);
         if (error)
             *error = PBError(PBRuntimeErrorImportFailed, [NSString stringWithFormat:@"Could not unpack the Linux system: %@ (line %d)", message, err.line]);
         return NO;
     }
-    // Only a complete import ever becomes visible under the final name, and the
-    // previous system is only deleted once the new one is in place.
-    NSURL *previous = nil;
-    if ([fm fileExistsAtPath:directory.path]) {
-        previous = [directory.URLByDeletingLastPathComponent
-                    URLByAppendingPathComponent:[NSString stringWithFormat:@".previous-%@", NSUUID.UUID.UUIDString]];
-        if (![fm moveItemAtURL:directory toURL:previous error:error]) {
-            [fm removeItemAtURL:staging error:nil];
-            return NO;
-        }
-    }
-    if (![fm moveItemAtURL:staging toURL:directory error:error]) {
-        [fm removeItemAtURL:staging error:nil];
-        if (previous)
-            [fm moveItemAtURL:previous toURL:directory error:nil]; // put the old system back
+    if (!PBStagedRootHasInit(staging)) {
+        PBRemoveRootArtifact(staging);
+        if (error)
+            *error = PBError(PBRuntimeErrorImportFailed, @"The Linux archive has no executable /sbin/init.");
         return NO;
     }
-    if (previous)
-        [fm removeItemAtURL:previous error:nil];
+
+    // Record both rename destinations before changing the live directory.
+    if (![identifier.UUIDString writeToURL:journal atomically:YES encoding:NSUTF8StringEncoding error:error]) {
+        PBRemoveRootArtifact(staging);
+        return NO;
+    }
+    BOOL hasPrevious = [fm fileExistsAtPath:directory.path];
+    if (hasPrevious && ![fm moveItemAtURL:directory toURL:previous error:error]) {
+        PBRemoveRootArtifact(journal);
+        PBRemoveRootArtifact(staging);
+        return NO;
+    }
+    if (![fm moveItemAtURL:staging toURL:directory error:error]) {
+        // Preserve the record if immediate rollback fails so startup can retry.
+        if (!hasPrevious || [fm moveItemAtURL:previous toURL:directory error:nil]) {
+            PBRemoveRootArtifact(journal);
+            PBRemoveRootArtifact(staging);
+        }
+        return NO;
+    }
     return YES;
 }
 
 - (BOOL)exportRootDirectory:(NSURL *)directory toArchive:(NSURL *)archive
                    progress:(void (^)(double, NSString *))progress error:(NSError **)error {
+    // The exporter truncates its output path. Reserve a new file first and
+    // only clean up a path this call created.
+    int fd = open(archive.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        if (error)
+            *error = PBError(PBRuntimeErrorExportFailed, @"Could not create the snapshot staging file.");
+        return NO;
+    }
+    close(fd);
     struct fakefsify_error err = {0};
     struct progress p = {.cookie = (__bridge void *) progress, .callback = pb_progress_trampoline};
-    [NSFileManager.defaultManager removeItemAtURL:archive error:nil];
     if (!fakefs_export(directory.fileSystemRepresentation, archive.fileSystemRepresentation, &err, p)) {
-        NSString *message = err.message ? [NSString stringWithUTF8String:err.message] : @"unknown error";
+        NSString *message = (err.message ? [NSString stringWithUTF8String:err.message] : nil) ?: @"unknown error";
         free(err.message);
+        PBRemoveRootArtifact(archive);
         if (error)
             *error = PBError(PBRuntimeErrorExportFailed, [NSString stringWithFormat:@"Could not export the Linux system: %@", message]);
         return NO;
@@ -494,40 +723,66 @@ static int write_guest_file(const char *path, NSData *contents, int mode) {
     return err;
 }
 
-static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
-    char *p = out;
-    char *end = out + size - 2;
+static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, NSString *label) {
+    size_t used = 0;
     for (NSString *item in items) {
-        const char *c = item.UTF8String;
-        while (p < end && (*p++ = *c++));
-        if (p >= end) {
-            *p++ = '\0';
-            break;
-        }
+        NSUInteger length = [item lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        // Reserve one terminator per item and one for the complete list.
+        if (length >= size - used - 1)
+            return [NSString stringWithFormat:@"%@ exceed the %zu-byte limit.", label, size];
+        const char *bytes = item.UTF8String;
+        if (!bytes || memchr(bytes, '\0', length))
+            return [NSString stringWithFormat:@"%@ contain invalid text.", label];
+        memcpy(out + used, bytes, length);
+        used += length;
+        out[used++] = '\0';
     }
-    *p = '\0';
+    out[used] = '\0';
+    return nil;
 }
 
 - (BOOL)bootWithConfiguration:(PBBootConfiguration *)config error:(NSError **)error {
     NSAssert(!NSThread.isMainThread, @"boot off the main thread");
+    char packedArguments[4096];
+    NSString *argumentError = config.firstProcessCommand.firstObject.length
+        ? pack_args(config.firstProcessCommand, packedArguments, sizeof(packedArguments), @"Init arguments")
+        : @"The Linux init command is empty.";
+    if (argumentError) {
+        if (error)
+            *error = PBError(PBRuntimeErrorBootFailed, argumentError);
+        return NO;
+    }
+    const char *argv = packedArguments;
+    __block NSURL *obsoleteRoot = nil;
+    __block NSError *commitError = nil;
     __block int err = 0;
     __block NSString *stage = @"";
+    __block BOOL requiresRelaunch = NO;
     dispatch_sync(self.kernelQueue, ^{
         if (self.booted)
             return;
+        if (self.mountedRootPath) {
+            requiresRelaunch = YES;
+            return;
+        }
         // Read-only route netlink (ip addr / ip link) backed by the host's interfaces.
         setenv("ISH_NETLINK_STUB", "1", 1);
-        proc_ish_version = strdup(config.versionString.UTF8String);
-        uname_hostname_override = strdup(config.hostname.UTF8String);
 
         stage = @"mounting the root filesystem";
         NSURL *data = [config.rootDirectory URLByAppendingPathComponent:@"data"];
         err = mount_root(&fakefs, data.fileSystemRepresentation);
         if (err < 0) return;
+        self.mountedRootPath = config.rootDirectory.path.stringByStandardizingPath;
+        proc_ish_version = strdup(config.versionString.UTF8String);
+        uname_hostname_override = strdup(config.hostname.UTF8String);
 
         stage = @"creating the first process";
         err = become_first_process();
-        if (err < 0) return;
+        if (err < 0) {
+            // The upstream constructor can leave a partially built task in TLS.
+            current = NULL;
+            return;
+        }
 
         static const struct { const char *path; int major, minor; } nodes[] = {
             {"/dev/tty1", TTY_CONSOLE_MAJOR, 1}, {"/dev/tty2", TTY_CONSOLE_MAJOR, 2},
@@ -588,33 +843,49 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
         tty_drivers[TTY_CONSOLE_MAJOR] = &pb_console_driver;
         set_console_device(TTY_CONSOLE_MAJOR, 1);
         err = create_stdio("/dev/console", TTY_CONSOLE_MAJOR, 1);
-        if (err < 0) return;
-
-        stage = @"starting init";
-        char argv[4096];
-        build_args(config.firstProcessCommand, argv, sizeof(argv));
-        const char *envp = "TERM=xterm-256color\0"
-                           "HOME=/root\0"
-                           "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0"
-                           "PYTHONMALLOC=malloc\0";
-        err = do_execve(config.firstProcessCommand.firstObject.UTF8String, config.firstProcessCommand.count, argv, envp);
-        if (err < 0) return;
-        err = task_start(current);
+        if (err >= 0) {
+            stage = @"starting init";
+            const char *envp = "TERM=xterm-256color\0"
+                               "HOME=/root\0"
+                               "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0"
+                               "PYTHONMALLOC=malloc\0";
+            err = do_execve(argv, config.firstProcessCommand.count, argv, envp);
+            if (err >= 0)
+                err = task_start(current);
+        }
         if (err < 0) {
             task_discard_unstarted(current);
-            current = NULL;
-            return;
         }
         current = NULL;
-        self.booted = YES;
-        self.bootDate = [NSDate date];
+        if (err >= 0) {
+            NSURL *cleanup = nil;
+            commitError = PBCommitRootSwap(config.rootDirectory, &cleanup);
+            if (commitError)
+                return;
+            obsoleteRoot = cleanup;
+            self.booted = YES;
+            self.bootDate = [NSDate date];
+        }
     });
-    if (err < 0) {
+    if (requiresRelaunch) {
         if (error)
-            *error = PBError(PBRuntimeErrorBootFailed,
-                             [NSString stringWithFormat:@"Linux failed while %@ (error %d).", stage, err]);
+            *error = PBError(PBRuntimeErrorBootFailed, @"Close and reopen Pocketbox to restart Linux.");
         return NO;
     }
+    if (err < 0) {
+        NSString *nextStep = self.mountedRootPath ? @" Close and reopen Pocketbox to try again." : @"";
+        if (error)
+            *error = PBError(PBRuntimeErrorBootFailed,
+                             [NSString stringWithFormat:@"Linux failed while %@ (error %d).%@", stage, err, nextStep]);
+        return NO;
+    }
+    if (commitError) {
+        if (error)
+            *error = commitError;
+        return NO;
+    }
+    if (obsoleteRoot)
+        PBRemoveRootArtifact(obsoleteRoot);
     return YES;
 }
 
@@ -658,19 +929,33 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
 
 - (PBTerminalChannel *)spawn:(NSArray<NSString *> *)argv environment:(NSArray<NSString *> *)environment
                      columns:(int)columns rows:(int)rows error:(NSError **)error {
+    if (argv.firstObject.length == 0) {
+        if (error) *error = PBError(PBRuntimeErrorSpawnFailed, @"Empty command.");
+        return nil;
+    }
+    char packedArguments[8192], packedEnvironment[16384];
+    NSString *argumentError = pack_args(argv, packedArguments, sizeof(packedArguments), @"Command arguments")
+        ?: pack_args(environment, packedEnvironment, sizeof(packedEnvironment), @"Environment variables");
+    if (!argumentError && [environment containsObject:@""])
+        argumentError = @"Environment variables contain an empty entry.";
+    if (argumentError) {
+        if (error) *error = PBError(PBRuntimeErrorSpawnFailed, argumentError);
+        return nil;
+    }
     if (!self.booted) {
         if (error) *error = PBError(PBRuntimeErrorNotBooted, @"Linux is not running yet.");
         return nil;
     }
-    if (argv.count == 0) {
-        if (error) *error = PBError(PBRuntimeErrorSpawnFailed, @"Empty command.");
-        return nil;
-    }
+    const char *args = packedArguments;
+    const char *env = packedEnvironment;
     PBTerminalChannel *channel = [PBTerminalChannel new];
     __block int err = 0;
     dispatch_sync(self.kernelQueue, ^{
         err = become_new_init_child();
-        if (err < 0) return;
+        if (err < 0) {
+            current = NULL;
+            return;
+        }
         pendingChannel = channel;
         struct tty *tty = pty_open_fake(&pb_pty_driver);
         pendingChannel = nil;
@@ -692,10 +977,7 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
             tty_release(tty);
             return;
         }
-        char args[8192], env[16384];
-        build_args(argv, args, sizeof(args));
-        build_args(environment, env, sizeof(env));
-        err = do_execve(argv.firstObject.UTF8String, argv.count, args, env);
+        err = do_execve(args, argv.count, args, env);
         if (err < 0) {
             task_discard_unstarted(current);
             current = NULL;
@@ -745,29 +1027,48 @@ static void build_args(NSArray<NSString *> *items, char *out, size_t size) {
 }
 
 - (NSArray<PBGuestProcess *> *)processes {
-    NSMutableArray *result = [NSMutableArray new];
     if (!self.booted)
-        return result;
+        return @[];
+    struct ProcessRecord {
+        int pid;
+        int parentPid;
+        BOOL zombie;
+        char name[sizeof(((struct task *) 0)->comm) + 1];
+    };
+    struct ProcessRecord *records = malloc(MAX_PID * sizeof(*records));
+    if (!records)
+        return @[];
+    size_t count = 0;
     lock(&pids_lock);
-    for (int i = 1; i < MAX_PID; i++) {
+    for (int i = 1; i <= MAX_PID; i++) {
         struct task *task = pid_get_task_zombie(i);
         if (task == NULL || task->pid != task->tgid)
             continue;
-        PBGuestProcess *process = [PBGuestProcess new];
-        process.pid = task->pid;
-        process.parentPid = task->parent ? task->parent->pid : 0;
-        char comm[sizeof(task->comm) + 1] = {0};
-        memcpy(comm, task->comm, sizeof(task->comm));
-        process.name = [NSString stringWithUTF8String:comm] ?: @"?";
-        process.zombie = task->zombie;
-        [result addObject:process];
+        struct ProcessRecord *record = &records[count++];
+        record->pid = task->pid;
+        record->parentPid = task->parent ? task->parent->pid : 0;
+        record->zombie = task->zombie;
+        memcpy(record->name, task->comm, sizeof(task->comm));
+        record->name[sizeof(task->comm)] = '\0';
     }
     unlock(&pids_lock);
+
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; i++) {
+        const struct ProcessRecord *record = &records[i];
+        PBGuestProcess *process = [PBGuestProcess new];
+        process.pid = record->pid;
+        process.parentPid = record->parentPid;
+        process.name = [NSString stringWithUTF8String:record->name] ?: @"?";
+        process.zombie = record->zombie;
+        [result addObject:process];
+    }
+    free(records);
     return result;
 }
 
 - (BOOL)sendSignal:(int)signal toPid:(int)pid {
-    if (!self.booted || pid <= 1)
+    if (!self.booted || pid <= 1 || pid > MAX_PID)
         return NO;
     BOOL sent = NO;
     lock(&pids_lock);
@@ -905,12 +1206,12 @@ struct pb_rt_msghdr {
     return os_proc_available_memory();
 }
 
-+ (NSString *)takeLastFatalMessage {
-    NSURL *url = FatalMessageURL();
-    NSString *message = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil];
-    if (message)
-        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
-    return message;
++ (NSString *)lastFatalMessage {
+    return [NSString stringWithContentsOfURL:FatalMessageURL() encoding:NSUTF8StringEncoding error:nil];
+}
+
++ (void)clearLastFatalMessage {
+    PBRemoveRootArtifact(FatalMessageURL());
 }
 
 @end

@@ -91,13 +91,16 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 /// Console output (init and kernel messages). Main thread only.
 @property (readonly) NSString *consoleLog;
 
-/// Unpacks a tar.gz root filesystem into `directory` (fakefs layout). Runs on the caller's thread.
+/// Recovers an interrupted root replacement and removes abandoned imports before boot.
+- (BOOL)recoverRootDirectory:(NSURL *)directory error:(NSError **)error;
+
+/// Unpacks a tar.gz root filesystem into `directory` (fakefs layout). Call before boot.
 - (BOOL)importRootArchive:(NSURL *)archive
               toDirectory:(NSURL *)directory
                  progress:(nullable void (^)(double fraction, NSString *message))progress
                     error:(NSError **)error;
 
-/// Packs a root filesystem back into a tar.gz archive. Runs on the caller's thread.
+/// Packs a root filesystem into a new staging archive. Runs on the caller's thread.
 - (BOOL)exportRootDirectory:(NSURL *)directory
                   toArchive:(NSURL *)archive
                    progress:(nullable void (^)(double fraction, NSString *message))progress
@@ -130,8 +133,9 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 
 + (uint64_t)hostMemoryFootprint;
 + (uint64_t)hostMemoryAvailable;
-/// Message recorded when the kernel died during the previous launch, if any. Reading clears it.
-+ (nullable NSString *)takeLastFatalMessage;
+/// Message recorded when the kernel died during the previous launch, if any.
++ (nullable NSString *)lastFatalMessage;
++ (void)clearLastFatalMessage;
 
 @end
 

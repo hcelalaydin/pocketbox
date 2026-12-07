@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import UIKit
@@ -17,10 +18,21 @@ final class LinuxEnvironment {
         var isRunning: Bool { self == .running }
     }
 
+    nonisolated enum PendingSystemChange: Equatable, Sendable {
+        case reset
+        case restore(String)
+    }
+
     private(set) var phase: Phase = .idle
     private(set) var alpineVersion: String = ""
     /// Set when the kernel died during the previous launch.
-    var lastCrashMessage: String?
+    var lastCrashMessage: String? {
+        didSet {
+            if oldValue != nil, lastCrashMessage == nil { PBRuntime.clearLastFatalMessage() }
+        }
+    }
+    var restoreErrorMessage: String?
+    private(set) var pendingSystemChange: PendingSystemChange?
 
     let settings: EnvironmentSettings
     /// Extra host folders mounted into Linux (guest path -> host URL), set before start().
@@ -28,12 +40,24 @@ final class LinuxEnvironment {
 
     init(settings: EnvironmentSettings) {
         self.settings = settings
-        lastCrashMessage = PBRuntime.takeLastFatalMessage()
+        lastCrashMessage = PBRuntime.lastFatalMessage()
+        let defaults = UserDefaults.standard
+        if let name = defaults.object(forKey: Self.systemChangeKey) as? String {
+            pendingSystemChange = .restore(name)
+        } else if defaults.bool(forKey: Self.systemChangeKey) {
+            pendingSystemChange = .reset
+        } else if let name = defaults.string(forKey: Self.legacyRestoreKey) {
+            pendingSystemChange = .restore(name)
+        } else if defaults.bool(forKey: Self.legacyResetKey) {
+            pendingSystemChange = .reset
+        }
     }
 
     nonisolated static let projectsMountPoint = "/root/projects"
     nonisolated static let home = "/root"
-    static let resetFlagKey = "pocketbox.resetSystemOnNextLaunch"
+    private static let systemChangeKey = "pocketbox.pendingSystemChange"
+    private static let legacyResetKey = "pocketbox.resetSystemOnNextLaunch"
+    private static let legacyRestoreKey = "pocketbox.restoreSnapshot"
 
     var hostname: String {
         Formatting.sanitizedHostname(UserDefaults.standard.string(forKey: "pocketbox.hostname") ?? "pocketbox")
@@ -52,11 +76,7 @@ final class LinuxEnvironment {
             if case .failed = phase { return true } else { return false }
         }() else { return }
 
-        if UserDefaults.standard.bool(forKey: Self.resetFlagKey) {
-            try? FileManager.default.removeItem(at: AppPaths.defaultRoot)
-            UserDefaults.standard.set(false, forKey: Self.resetFlagKey)
-        }
-
+        let scheduledChange = phase == .idle ? pendingSystemChange : nil
         let root = AppPaths.defaultRoot
         let hostname = hostname
         let projects = AppPaths.projects
@@ -67,18 +87,32 @@ final class LinuxEnvironment {
         phase = .booting
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                if let restoreError = SnapshotRestore.applyIfPending() {
-                    await MainActor.run { self?.lastCrashMessage = restoreError }
+                let runtime = PBRuntime.shared()
+                try runtime.recoverRootDirectory(root)
+                let change = await MainActor.run { [weak self] () -> PendingSystemChange? in
+                    guard let self, let scheduledChange, self.pendingSystemChange == scheduledChange else { return nil }
+                    self.cancelPendingSystemChange()
+                    return scheduledChange
                 }
-                let needsImport = !FileManager.default.fileExists(atPath: root.appending(path: "meta.db").path)
+                if case let .restore(name) = change {
+                    do {
+                        try SnapshotArchive.restore(named: name, to: root)
+                    } catch {
+                        let message = "Restoring \(name) failed: \(error.localizedDescription)"
+                        await MainActor.run { self?.restoreErrorMessage = message }
+                        try runtime.recoverRootDirectory(root)
+                    }
+                }
+                let needsImport = change == .reset || !FileManager.default.fileExists(atPath: root.appending(path: "meta.db").path)
                 if needsImport {
                     await MainActor.run { self?.phase = .unpacking(progress: 0, message: "Preparing Linux") }
                     guard let archive = AppPaths.bundledRootArchive else {
                         throw NSError(domain: "Pocketbox", code: 1,
                                       userInfo: [NSLocalizedDescriptionKey: "The Linux system image is missing from the app bundle."])
                     }
-                    try PBRuntime.shared().importRootArchive(archive, toDirectory: root) { fraction, message in
+                    try runtime.importRootArchive(archive, toDirectory: root) { fraction, message in
                         Task { @MainActor in
+                            guard case .unpacking = self?.phase else { return }
                             self?.phase = .unpacking(progress: fraction, message: message.isEmpty ? "Unpacking Linux" : message)
                         }
                     }
@@ -93,7 +127,7 @@ final class LinuxEnvironment {
                 config.files = guest.files
                 config.fileModes = guest.modes
                 config.extraMounts = mounts
-                try PBRuntime.shared().boot(with: config)
+                try runtime.boot(with: config)
                 let release = (try? String(contentsOf: root.appending(path: "data/etc/alpine-release"), encoding: .utf8))?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 await MainActor.run {
@@ -106,9 +140,30 @@ final class LinuxEnvironment {
         }
     }
 
-    /// Deletes the Linux system on the next launch (projects are kept).
+    /// Replaces the Linux system with the bundled image on the next launch.
     func scheduleReset() {
-        UserDefaults.standard.set(true, forKey: Self.resetFlagKey)
+        updatePendingSystemChange(.reset)
+    }
+
+    func scheduleRestore(_ archive: URL) {
+        updatePendingSystemChange(.restore(archive.lastPathComponent))
+    }
+
+    func cancelPendingSystemChange() {
+        updatePendingSystemChange(nil)
+    }
+
+    private func updatePendingSystemChange(_ change: PendingSystemChange?) {
+        let defaults = UserDefaults.standard
+        switch change {
+        case .reset: defaults.set(true, forKey: Self.systemChangeKey)
+        case .restore(let name): defaults.set(name, forKey: Self.systemChangeKey)
+        case nil: break
+        }
+        defaults.removeObject(forKey: Self.legacyResetKey)
+        defaults.removeObject(forKey: Self.legacyRestoreKey)
+        if change == nil { defaults.removeObject(forKey: Self.systemChangeKey) }
+        pendingSystemChange = change
     }
 
     // MARK: Processes
@@ -178,6 +233,94 @@ final class LinuxEnvironment {
         if full == base { return Self.projectsMountPoint }
         guard full.hasPrefix(base + "/") else { return nil }
         return Self.projectsMountPoint + "/" + full.dropFirst(base.count + 1)
+    }
+}
+
+nonisolated enum SnapshotArchive {
+    private static let archiveExtension = ".tar.gz"
+
+    static func create(progress: @escaping @Sendable (Double) -> Void) throws {
+        let date = Date().formatted(.iso8601.year().month().day().dateSeparator(.dash)
+            .time(includingFractionalSeconds: false).timeSeparator(.omitted))
+        let name = "pocketbox-" + date.replacingOccurrences(of: ":", with: "")
+        _ = try writeSnapshot(named: name, to: AppPaths.snapshots) { staging in
+            try PBRuntime.shared().exportRootDirectory(AppPaths.defaultRoot, toArchive: staging) { fraction, _ in
+                progress(fraction)
+            }
+        }
+    }
+
+    @discardableResult
+    static func importFile(_ source: URL, to directory: URL = AppPaths.snapshots) throws -> URL {
+        let access = source.startAccessingSecurityScopedResource()
+        defer { if access { source.stopAccessingSecurityScopedResource() } }
+
+        return try writeSnapshot(named: source.lastPathComponent, to: directory) { staging in
+            var coordinationError: NSError?
+            var copyError: Error?
+            NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { url in
+                do {
+                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                        throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Choose a snapshot archive file."])
+                    }
+                    try FileManager.default.copyItem(at: url, to: staging)
+                } catch {
+                    copyError = error
+                }
+            }
+            if let error = copyError ?? coordinationError { throw error }
+        }
+    }
+
+    static func restore(named name: String, to root: URL) throws {
+        let archive = AppPaths.snapshots.appending(path: name)
+        guard name == archive.lastPathComponent, name.hasSuffix(archiveExtension),
+              FileManager.default.fileExists(atPath: archive.path) else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "The snapshot was not found."])
+        }
+        try PBRuntime.shared().importRootArchive(archive, toDirectory: root, progress: nil)
+    }
+
+    static func writeSnapshot(named name: String, to directory: URL, writer: (URL) throws -> Void) throws -> URL {
+        let files = FileManager.default
+        let stage = try files.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                  appropriateFor: directory, create: true)
+        defer { try? files.removeItem(at: stage) }
+        let stagingFile = stage.appending(path: "archive")
+        try writer(stagingFile)
+
+        let target = directory.appending(component: fileName(for: name))
+        do {
+            try publish(stagingFile, to: target)
+            return target
+        } catch let error as POSIXError where error.code == .EEXIST {
+            let unique = directory.appending(component: fileName(for: name, collisionSuffix: "-\(UUID())"))
+            try publish(stagingFile, to: unique)
+            return unique
+        }
+    }
+
+    private static func publish(_ source: URL, to destination: URL) throws {
+        // The replacement directory is on the target volume. An exclusive rename publishes without clobbering.
+        let failure = source.withUnsafeFileSystemRepresentation { from in
+            destination.withUnsafeFileSystemRepresentation { to in
+                guard let from, let to else { return EINVAL }
+                return renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+            }
+        }
+        if failure != 0 { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
+    }
+
+    private static func fileName(for name: String, collisionSuffix: String = "") -> String {
+        let stem = name.hasSuffix(archiveExtension) ? name.dropLast(archiveExtension.count) : name[...]
+        let suffix = collisionSuffix + archiveExtension
+        var remainingBytes = Int(NAME_MAX) - suffix.utf8.count
+        let shortened = stem.prefix { character in
+            remainingBytes -= String(character).decomposedStringWithCanonicalMapping.utf8.count
+            return remainingBytes >= 0
+        }
+        return (shortened.isEmpty ? "snapshot" : shortened) + suffix
     }
 }
 

@@ -34,6 +34,7 @@ struct DashboardView: View {
                 .padding()
             }
             .background(Color(uiColor: .systemGroupedBackground))
+            .safeAreaInset(edge: .top, spacing: 0) { SystemChangeBanner().padding(.horizontal) }
             .navigationTitle("Dashboard")
             .refreshable { refresh() }
             .task {
@@ -65,7 +66,7 @@ struct DashboardView: View {
                 Spacer()
             }
             if let boot = PBRuntime.shared().bootDate {
-                LabeledContent("Up since") { Text(boot, style: .relative) }
+                LabeledContent("Uptime") { Text(boot, style: .relative) }
             }
             if !model.environment.alpineVersion.isEmpty {
                 LabeledContent("Alpine", value: model.environment.alpineVersion)
@@ -118,14 +119,14 @@ struct DashboardView: View {
 
     private var resourcesCard: some View {
         Card(title: "Resources", symbol: "memorychip") {
-            // os_proc_available_memory() is 0 where it is not supported (Simulator, Mac).
-            let known = memory.available > 0
-            let total = known ? Double(memory.footprint + memory.available) : Double(ProcessInfo.processInfo.physicalMemory)
-            Gauge(value: total > 0 ? min(1, Double(memory.footprint) / total) : 0) {
+            Gauge(value: memory.usageFraction(physicalMemory: ProcessInfo.processInfo.physicalMemory)) {
                 Text("Memory")
             } currentValueLabel: {
-                Text(known ? "\(Formatting.bytes(memory.footprint)) used, \(Formatting.bytes(memory.available)) left"
-                           : "\(Formatting.bytes(memory.footprint)) used")
+                if let available = memory.available {
+                    Text("\(Formatting.bytes(memory.footprint)) used, \(Formatting.bytes(available)) left")
+                } else {
+                    Text("\(Formatting.bytes(memory.footprint)) used")
+                }
             }
             .gaugeStyle(.linearCapacity)
             .tint(memory.isLow ? .orange : .accentColor)
@@ -229,12 +230,30 @@ struct HelpCard: View {
     }
 }
 
-struct MemorySample {
-    var footprint: UInt64
-    var available: UInt64
-    var isLow: Bool { available > 0 && available < 300 * 1024 * 1024 }
+nonisolated struct MemorySample {
+    let footprint: UInt64
+    let available: UInt64?
+
+    var isLow: Bool { available.map { $0 < 300 * 1024 * 1024 } ?? false }
+
+    func usageFraction(physicalMemory: UInt64) -> Double {
+        let used = Double(footprint)
+        if let available {
+            return available == 0 ? 1 : used / (used + Double(available))
+        }
+        return physicalMemory > 0 ? min(1, used / Double(physicalMemory)) : 0
+    }
+
     static func now() -> MemorySample {
-        MemorySample(footprint: PBRuntime.hostMemoryFootprint(), available: PBRuntime.hostMemoryAvailable())
+        let available = PBRuntime.hostMemoryAvailable()
+        // Zero headroom is meaningful on physical iOS devices.
+        #if targetEnvironment(simulator) || targetEnvironment(macCatalyst)
+        let zeroIsSupported = false
+        #else
+        let zeroIsSupported = !ProcessInfo.processInfo.isiOSAppOnMac
+        #endif
+        return MemorySample(footprint: PBRuntime.hostMemoryFootprint(),
+                            available: available > 0 || zeroIsSupported ? available : nil)
     }
 }
 
@@ -289,8 +308,12 @@ struct QRSheet: View {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
-              let cg = CIContext().createCGImage(output, from: output.extent) else { return nil }
+        guard let code = filter.outputImage else { return nil }
+        // The filter's output uses one pixel per module.
+        let quietZone = CIImage(color: .white).cropped(to: code.extent.insetBy(dx: -4, dy: -4))
+        let output = code.composited(over: quietZone).samplingNearest()
+            .transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cg = CIContext().createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 }
