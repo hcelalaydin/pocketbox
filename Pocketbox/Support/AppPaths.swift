@@ -25,11 +25,36 @@ nonisolated enum AppPaths {
     /// The real files of the Linux filesystem (read-only browsing from the host).
     static var defaultRootData: URL { defaultRoot.appending(path: "data", directoryHint: .isDirectory) }
     static var userRecipes: URL { ensure(support.appending(path: "Recipes", directoryHint: .isDirectory)) }
-    static var journal: URL { support.appending(path: "session-journal.json") }
     static var snippets: URL { support.appending(path: "snippets.json") }
     static var environment: URL { support.appending(path: "environment.json") }
 
     static var bundledRootArchive: URL? { Bundle.main.url(forResource: "root", withExtension: "tar.gz") }
+
+    static func legacyJournal(in support: URL) -> URL {
+        support.appending(path: "session-journal.json")
+    }
+
+    static func journal(in support: URL) -> URL {
+        support.appending(path: "SessionJournal/session-journal.json")
+    }
+
+    static func prepareJournal(in support: URL) throws -> URL {
+        let destination = journal(in: support)
+        var directory = destination.deletingLastPathComponent()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var backup = URLResourceValues()
+        backup.isExcludedFromBackup = true
+        try directory.setResourceValues(backup)
+
+        var legacy = legacyJournal(in: support)
+        if fileManager.fileExists(atPath: legacy.path) {
+            try legacy.setResourceValues(backup)
+            if !fileManager.fileExists(atPath: destination.path) {
+                try fileManager.moveItem(at: legacy, to: destination)
+            }
+        }
+        return destination
+    }
 
     @discardableResult
     /// True when `url`, after resolving links and "..", is `root` or inside it.

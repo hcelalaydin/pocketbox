@@ -3,11 +3,14 @@ import UIKit
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @State private var confirmReset = false
 
     var body: some View {
         @Bindable var appearance = model.appearance
         @Bindable var keepAlive = model.keepAlive
+        let notifier = model.notifier
         NavigationStack {
             Form {
                 Section("Terminal") {
@@ -72,11 +75,22 @@ struct SettingsView: View {
                         ForEach(KeepAliveManager.AutoStop.allCases) { Text($0.label).tag($0) }
                     }
                     .disabled(!keepAlive.journalEnabled)
-                    NavigationLink("Open Journal") { JournalView() }
-                    Toggle("Notifications", isOn: Binding(get: { model.notifier.enabled }, set: {
-                        model.notifier.enabled = $0
-                        if $0 { model.notifier.requestAuthorizationIfNeeded() }
+                    NavigationLink("Open Journal") { journalDestination }
+                    Toggle("Notifications", isOn: Binding(get: { notifier.enabled && notifier.systemPermissionGranted }, set: {
+                        notifier.enabled = $0
+                        if $0 { notifier.requestAuthorizationIfNeeded() }
                     }))
+                    .disabled(notifier.systemPermissionDenied)
+                    if notifier.systemPermissionDenied {
+                        Button {
+                            if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text("Open Settings")
+                                Text("Notifications are off in iOS.").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 } header: {
                     Text("Background")
                 } footer: {
@@ -113,6 +127,21 @@ struct SettingsView: View {
                 Text("Installed packages and settings inside Linux are deleted. Your ~/projects folder and snapshots are kept.")
             }
         }
+        .task(id: scenePhase) {
+            if scenePhase == .active { await notifier.refreshSystemPermission() }
+        }
+    }
+
+    private var journalDestination: some View {
+        let journal = model.journal
+        return JournalView()
+            .alert("Couldn’t Clear Journal", isPresented: Binding(get: { journal.clearError != nil }, set: {
+                if !$0 { journal.clearError = nil }
+            })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(journal.clearError ?? "")
+            }
     }
 }
 
@@ -153,11 +182,17 @@ struct ThemePicker: View {
 
 struct EnvironmentVariablesView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
     @State private var editing: EnvironmentSettings.Variable?
+    @State private var removalError: String?
 
     var body: some View {
         List {
             Section {
+                if model.settings.variables.isEmpty {
+                    ContentUnavailableView("No Environment Variables", systemImage: "key",
+                                           description: Text("Tap Add to set a variable for new tabs."))
+                }
                 ForEach(model.settings.variables) { variable in
                     Button { editing = variable } label: {
                         HStack {
@@ -170,7 +205,12 @@ struct EnvironmentVariablesView: View {
                     }
                 }
                 .onDelete { offsets in
-                    for index in offsets { model.settings.remove(model.settings.variables[index]) }
+                    let variables = offsets.map { model.settings.variables[$0] }
+                    do {
+                        for variable in variables { try model.settings.remove(variable) }
+                    } catch {
+                        removalError = error.localizedDescription
+                    }
                 }
             } footer: {
                 Text("Applies to tabs opened after you save. Secret values are stored in the Keychain on this device and never written to the Linux disk.")
@@ -178,21 +218,36 @@ struct EnvironmentVariablesView: View {
         }
         .navigationTitle("Environment")
         .toolbar {
-            Button { editing = EnvironmentSettings.Variable(name: "", value: "", isSecret: true) } label: { Label("Add", systemImage: "plus") }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Add", systemImage: "plus") {
+                    editing = EnvironmentSettings.Variable(name: "", value: "", isSecret: true)
+                }
+                Button("Done") { dismiss() }
+            }
         }
         .sheet(item: $editing) { variable in
-            VariableForm(variable: variable) { updated, secret in model.settings.upsert(updated, secretValue: secret) }
+            VariableForm(variable: variable)
+        }
+        .alert("Couldn’t Delete Variable", isPresented: Binding(get: { removalError != nil }, set: {
+            if !$0 { removalError = nil }
+        })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(removalError ?? "")
         }
     }
 }
 
-struct VariableForm: View {
-    @State var variable: EnvironmentSettings.Variable
-    let onSave: (EnvironmentSettings.Variable, String?) -> Void
-    @State private var secret = ""
+private struct VariableForm: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State var variable: EnvironmentSettings.Variable
+    @State private var hasStoredSecret = false
+    @State private var saveError: String?
 
     var body: some View {
+        let validationError = EnvironmentSettings.validationError(for: variable, in: model.settings.variables,
+                                                                  hasStoredSecret: hasStoredSecret)
         NavigationStack {
             Form {
                 TextField("NAME", text: $variable.name)
@@ -201,15 +256,21 @@ struct VariableForm: View {
                     .autocorrectionDisabled()
                 Toggle("Secret (Keychain)", isOn: $variable.isSecret)
                 if variable.isSecret {
-                    SecureField(Keychain.get(variable.keychainKey) == nil ? "Value" : "Leave empty to keep the current value", text: $secret)
+                    SecureField("Value", text: $variable.value)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 } else {
                     TextField("Value", text: $variable.value)
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
-                if !variable.name.isEmpty && !Formatting.isValidEnvName(variable.name) {
-                    Text("Use letters, digits and _ only, not starting with a digit.").font(.footnote).foregroundStyle(.red)
+                if hasStoredSecret && variable.value.isEmpty {
+                    Text(variable.isSecret ? "Leave blank to keep the saved value." : "Leave blank to move the saved value here.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let validationError, !variable.name.isEmpty {
+                    Text(validationError.localizedDescription).font(.footnote).foregroundStyle(.red)
                 }
             }
             .navigationTitle(variable.name.isEmpty ? "New Variable" : variable.name)
@@ -218,11 +279,37 @@ struct VariableForm: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(variable, variable.isSecret && !secret.isEmpty ? secret : nil)
-                        dismiss()
+                        do {
+                            try model.settings.upsert(variable)
+                            dismiss()
+                        } catch {
+                            if error as? EnvironmentSettings.EditError == .recoveryFailed, !variable.isSecret,
+                               let saved = model.settings.variables.first(where: { $0.id == variable.id && !$0.isSecret }) {
+                                // A failed rollback can leave the plain value committed. Keep it on retry.
+                                variable.value = saved.value
+                                hasStoredSecret = false
+                            }
+                            saveError = error.localizedDescription
+                        }
                     }
-                    .disabled(!Formatting.isValidEnvName(variable.name))
+                    .disabled(validationError != nil)
                 }
+            }
+            .onAppear {
+                guard model.settings.variables.contains(where: { $0.id == variable.id && $0.isSecret }) else { return }
+                do {
+                    hasStoredSecret = try Keychain.read(variable.keychainKey)?.isEmpty == false
+                } catch {
+                    hasStoredSecret = false
+                    saveError = error.localizedDescription
+                }
+            }
+            .alert("Couldn’t Save Variable", isPresented: Binding(get: { saveError != nil }, set: {
+                if !$0 { saveError = nil }
+            })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
             }
         }
     }
@@ -268,7 +355,7 @@ struct PrivacyView: View {
             Section {
                 Text("Pocketbox collects no data. There is no analytics, no tracking and no account.")
                 Text("Your terminal input and output, files and projects never leave the device unless a program you run sends them (for example git push, or an AI coding tool talking to its own service).")
-                Text("The optional Session Journal stores coarse locations (about 100 m) on this device only. Turn it off and clear it at any time.")
+                Text("The optional Session Journal stores coarse locations (about 100 m) on this device. Its storage is marked for exclusion from device backups. You can turn it off and clear it at any time.")
                 Text("AI coding tools you install from Recipes are made by other companies. They send what you ask them, and the files they read, to their own service under your account and their terms. Pocketbox shows this before you install one.")
                 Text("Network scans run only when you ask. When a Linux program asks for one, Pocketbox asks you first. Results stay on the device.")
                 Text("Secrets you add in Environment are kept in the iOS Keychain on this device.")

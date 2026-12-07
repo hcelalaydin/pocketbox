@@ -46,9 +46,9 @@ final class KeepAliveManager: NSObject {
     @ObservationIgnored private let manager = CLLocationManager()
     @ObservationIgnored private var autoStopTimer: Timer?
     @ObservationIgnored private var hasActiveWork: () -> Bool = { false }
-    @ObservationIgnored private var continuedTask: AnyObject?
+    @ObservationIgnored private var continuedTask: BGTask?
     @ObservationIgnored private var continuedProgressTimer: Timer?
-    @ObservationIgnored private var continuedProgress: () -> (fraction: Double?, done: Bool) = { (nil, true) }
+    @ObservationIgnored private var continuedRequest: (id: String, progress: () -> (fraction: Double?, done: Bool))?
 
     static var continuedTaskPrefix: String { (Bundle.main.bundleIdentifier ?? "dev.pocketbox.app") + ".continued" }
 
@@ -70,7 +70,6 @@ final class KeepAliveManager: NSObject {
 
     func configure(hasActiveWork: @escaping () -> Bool) {
         self.hasActiveWork = hasActiveWork
-        registerContinuedProcessing()
     }
 
     var permissionDenied: Bool { authorization == .denied || authorization == .restricted }
@@ -108,12 +107,20 @@ final class KeepAliveManager: NSObject {
     // MARK: App lifecycle
 
     func appDidEnterBackground(runningSessions: Int) {
-        backgroundSince = Date()
+        let enteredBackground = Date()
+        backgroundSince = enteredBackground
         if journalEnabled, isUpdatingLocation, runningSessions > 0 {
             journal.record(.backgrounded, "\(runningSessions) session\(runningSessions == 1 ? "" : "s") kept running")
         }
         if isUpdatingLocation, !hasActiveWork(), runningSessions == 0 {
-            endLocation()
+            // Daemons and other guest processes can outlive the last terminal tab.
+            Task { [weak self] in
+                let hasGuestWork = await Task.detached(priority: .utility) {
+                    PBRuntime.shared().processes().contains { Self.isGuestWork(pid: $0.pid, zombie: $0.zombie) }
+                }.value
+                guard let self, self.backgroundSince == enteredBackground, !hasGuestWork, !self.hasActiveWork() else { return }
+                self.endLocation()
+            }
         }
         autoStopTimer?.invalidate()
         if autoStop != .never, isUpdatingLocation {
@@ -121,6 +128,10 @@ final class KeepAliveManager: NSObject {
                 MainActor.assumeIsolated { self?.endLocation() }
             }
         }
+    }
+
+    nonisolated static func isGuestWork(pid: Int32, zombie: Bool) -> Bool {
+        pid > 1 && !zombie // PID 1 is the idle guest init.
     }
 
     func appWillEnterForeground() {
@@ -137,9 +148,14 @@ final class KeepAliveManager: NSObject {
         return false
     }
 
-    private func registerContinuedProcessing() {
-        guard #available(iOS 26.0, *) else { return }
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.continuedTaskPrefix + ".*", using: .main) { [weak self] task in
+    /// Asks iOS to keep a busy tab running in the background with a progress UI.
+    func requestContinuedProcessing(title: String, subtitle: String,
+                                    progress: @escaping () -> (fraction: Double?, done: Bool)) -> String? {
+        guard #available(iOS 26.0, *) else { return "Needs iOS 26 or later." }
+        guard continuedRequest == nil else { return "A background task is already running." }
+        let scheduler = BGTaskScheduler.shared
+        let identifier = Self.continuedTaskPrefix + "." + UUID().uuidString
+        let registered = scheduler.register(forTaskWithIdentifier: identifier, using: .main) { [weak self] task in
             MainActor.assumeIsolated {
                 guard let self, let task = task as? BGContinuedProcessingTask else {
                     task.setTaskCompleted(success: false)
@@ -148,43 +164,43 @@ final class KeepAliveManager: NSObject {
                 self.run(task)
             }
         }
-    }
-
-    /// Asks iOS to keep a busy tab running in the background with a progress UI.
-    func requestContinuedProcessing(title: String, subtitle: String,
-                                    progress: @escaping () -> (fraction: Double?, done: Bool)) -> String? {
-        guard #available(iOS 26.0, *) else { return "Needs iOS 26 or later." }
-        continuedProgress = progress
-        let request = BGContinuedProcessingTaskRequest(
-            identifier: Self.continuedTaskPrefix + "." + UUID().uuidString.prefix(8),
-            title: title, subtitle: subtitle)
+        guard registered else { return "iOS could not register background processing." }
+        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: title, subtitle: subtitle)
         request.strategy = .fail
+        continuedRequest = (identifier, progress)
         do {
-            try BGTaskScheduler.shared.submit(request)
+            try scheduler.submit(request)
             continuedTaskTitle = title
             return nil
         } catch {
+            continuedRequest = nil
             return "iOS could not start background processing right now (\(error.localizedDescription))."
         }
     }
 
     @available(iOS 26.0, *)
     private func run(_ task: BGContinuedProcessingTask) {
+        let identifier = task.identifier
+        guard continuedRequest?.id == identifier, continuedTask == nil else {
+            task.setTaskCompleted(success: false)
+            return
+        }
         continuedTask = task
         task.progress.totalUnitCount = 100
         task.expirationHandler = { [weak self] in
-            MainActor.assumeIsolated {
-                self?.finishContinued(success: false)
+            Task { @MainActor in
+                self?.finishContinued(identifier: identifier, success: false)
             }
         }
         continuedProgressTimer?.invalidate()
         continuedProgressTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let task = self.continuedTask as? BGContinuedProcessingTask else { return }
-                let state = self.continuedProgress()
+                guard let self, let task = self.continuedTask as? BGContinuedProcessingTask,
+                      let request = self.continuedRequest, request.id == identifier else { return }
+                let state = request.progress()
                 if state.done {
                     task.progress.completedUnitCount = 100
-                    self.finishContinued(success: true)
+                    self.finishContinued(identifier: identifier, success: true)
                     return
                 }
                 if let fraction = state.fraction {
@@ -197,13 +213,13 @@ final class KeepAliveManager: NSObject {
         }
     }
 
-    private func finishContinued(success: Bool) {
+    private func finishContinued(identifier: String, success: Bool) {
+        guard let task = continuedTask, task.identifier == identifier else { return }
         continuedProgressTimer?.invalidate()
         continuedProgressTimer = nil
-        if #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask {
-            task.setTaskCompleted(success: success)
-        }
+        task.setTaskCompleted(success: success)
         continuedTask = nil
+        continuedRequest = nil
         continuedTaskTitle = nil
     }
 }
