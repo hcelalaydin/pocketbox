@@ -39,14 +39,31 @@ final class PortMonitor {
         }
     }
 
+    nonisolated struct RefreshGate {
+        private var isRefreshing = false
+        private var lastStart: ContinuousClock.Instant?
+
+        mutating func begin(at now: ContinuousClock.Instant) -> Bool {
+            guard !isRefreshing else { return false }
+            // Leave time for in-progress TCP connects to drop out of the candidate set.
+            if let lastStart, lastStart.duration(to: now) < .milliseconds(1500) { return false }
+            lastStart = now
+            isRefreshing = true
+            return true
+        }
+
+        mutating func finish() {
+            isRefreshing = false
+        }
+    }
+
     private(set) var ports: [Port] = []
     /// A newly opened port, cleared after the UI has shown it.
     var announcement: Port?
     private(set) var wifiAddress: String?
 
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var isRefreshing = false
-    @ObservationIgnored private var lastRefresh: ContinuousClock.Instant?
+    @ObservationIgnored private var refreshGate = RefreshGate()
     @ObservationIgnored private var firstSeen: [Int: Date] = [:]
     /// Ports seen once; confirmed on the next scan (filters connects in progress).
     @ObservationIgnored private var candidates: Set<Int> = []
@@ -66,18 +83,14 @@ final class PortMonitor {
     }
 
     func refresh() {
-        guard !isRefreshing else { return }
-        // Leave time for in-progress TCP connects to drop out of the candidate set.
-        if let lastRefresh, lastRefresh.duration(to: .now) < .milliseconds(1500) { return }
-        isRefreshing = true
+        guard refreshGate.begin(at: .now) else { return }
         Task.detached(priority: .utility) {
             let sockets = PBRuntime.listeningSockets().map { ($0.port, $0.address, $0.allInterfaces) }
             let ip = Self.currentWiFiAddress()
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.apply(sockets, ip: ip)
-                self.lastRefresh = .now
-                self.isRefreshing = false
+                self.refreshGate.finish()
             }
         }
     }

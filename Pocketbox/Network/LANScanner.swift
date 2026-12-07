@@ -215,18 +215,16 @@ nonisolated enum LANScanner {
 
     /// Non-blocking connects. Prefer an open port, but a refusal also proves a host is there.
     private static func connectSweep(_ targets: [String], isCancelled: @escaping @Sendable () -> Bool) async -> [String: (port: Int, open: Bool)] {
+        guard !targets.isEmpty, !isCancelled() else { return [:] }
+        let probes = targets.flatMap { address in discoveryPorts.map { (address, $0) } }
+        let answers = await onSocketQueue {
+            // At 64 sockets, 50 ms per probe gives a silent /24 about 1.6 s of socket waits.
+            // The ping sweep has already sent traffic to each address before we connect.
+            probe(probes[...], timeoutMS: 50, countRefusedAsAlive: true, isCancelled: isCancelled)
+        }
         var result: [String: (port: Int, open: Bool)] = [:]
-        let addressesPerBatch = maxProbeSockets / discoveryPorts.count
-        for start in stride(from: 0, to: targets.count, by: addressesPerBatch) {
-            guard !Task.isCancelled else { break }
-            let end = min(start + addressesPerBatch, targets.count)
-            let probes = targets[start..<end].flatMap { address in discoveryPorts.map { (address, $0) } }
-            let answers = await onSocketQueue {
-                probe(probes[...], timeout: 0.6, countRefusedAsAlive: true, isCancelled: isCancelled)
-            }
-            for (address, port, open) in answers where result[address] == nil || (open && result[address]?.open == false) {
-                result[address] = (port, open)
-            }
+        for (address, port, open) in answers where result[address] == nil || (open && result[address]?.open == false) {
+            result[address] = (port, open)
         }
         return result
     }
@@ -238,7 +236,7 @@ nonisolated enum LANScanner {
             guard !Task.isCancelled else { break }
             let batch = probes[start..<min(start + maxProbeSockets, probes.count)]
             let answers = await onSocketQueue {
-                probe(batch, timeout: 0.8, countRefusedAsAlive: false, isCancelled: isCancelled)
+                probe(batch, timeoutMS: 800, countRefusedAsAlive: false, isCancelled: isCancelled)
             }
             for (address, port, open) in answers where open {
                 result[address, default: []].append(port)
@@ -247,60 +245,91 @@ nonisolated enum LANScanner {
         return result
     }
 
+    /// Round up to the next millisecond and recheck cancellation at least every 100 ms.
+    static func pollTimeoutMS(now: UInt64, deadline: UInt64) -> Int32 {
+        guard now < deadline else { return 0 }
+        let remainingNS = min(deadline - now, 100_000_000)
+        return Int32((remainingNS + 999_999) / 1_000_000)
+    }
+
+    private struct PendingProbe {
+        let fd: Int32
+        let address: String
+        let port: Int
+        let deadline: UInt64
+    }
+
     /// Returns (address, port, open) for every probe that got an answer.
-    private static func probe(_ probes: ArraySlice<(String, Int)>, timeout: Double, countRefusedAsAlive: Bool,
+    private static func probe(_ probes: ArraySlice<(String, Int)>, timeoutMS: Int, countRefusedAsAlive: Bool,
                               isCancelled: () -> Bool) -> [(String, Int, Bool)] {
-        var waiting: [(Int32, String, Int)] = []
-        defer { waiting.forEach { close($0.0) } }
+        var waiting: [PendingProbe] = []
+        defer { waiting.forEach { close($0.fd) } }
         var answered: [(String, Int, Bool)] = []
-        for (address, port) in probes {
+        var next = probes.startIndex
+        while next < probes.endIndex || !waiting.isEmpty {
             guard !isCancelled() else { return [] }
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { continue }
-            let flags = fcntl(fd, F_GETFL)
-            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            while waiting.count < maxProbeSockets, next < probes.endIndex {
+                guard !isCancelled() else { return [] }
+                let fd = socket(AF_INET, SOCK_STREAM, 0)
+                // Under descriptor pressure, wait for an active probe to release a slot.
+                if fd < 0, !waiting.isEmpty, errno == EMFILE || errno == ENFILE { break }
+                let (address, port) = probes[next]
+                next += 1
+                guard fd >= 0 else { continue }
+                let flags = fcntl(fd, F_GETFL)
+                guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                    close(fd)
+                    continue
+                }
+                var on: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = in_port_t(UInt16(port).bigEndian)
+                guard inet_pton(AF_INET, address, &addr.sin_addr) == 1 else {
+                    close(fd)
+                    continue
+                }
+                let deadline = DispatchTime.now() + .milliseconds(timeoutMS)
+                let rc = withUnsafePointer(to: &addr) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+                }
+                let status = rc == 0 ? 0 : errno
+                if status == EINPROGRESS {
+                    waiting.append(PendingProbe(fd: fd, address: address, port: port, deadline: deadline.uptimeNanoseconds))
+                    continue
+                }
                 close(fd)
-                continue
+                if status == 0 || (status == ECONNREFUSED && countRefusedAsAlive) {
+                    answered.append((address, port, status == 0))
+                }
             }
-            var on: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(UInt16(port).bigEndian)
-            inet_pton(AF_INET, address, &addr.sin_addr)
-            let rc = withUnsafePointer(to: &addr) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-            }
-            if rc == 0 {
-                close(fd)
-                answered.append((address, port, true))
-            } else if errno == EINPROGRESS {
-                waiting.append((fd, address, port))
-            } else {
-                if errno == ECONNREFUSED && countRefusedAsAlive { answered.append((address, port, false)) }
-                close(fd)
-            }
-        }
-        let deadline = Date().addingTimeInterval(timeout)
-        while !waiting.isEmpty, !isCancelled(), Date() < deadline {
-            var fds = waiting.map { pollfd(fd: $0.0, events: Int16(POLLOUT), revents: 0) }
-            let waitMS = Int32(min(100, max(1, deadline.timeIntervalSinceNow * 1000)))
+
+            // Entries are appended in deadline order, including when the window refills.
+            guard let oldest = waiting.first else { break }
+            var fds = waiting.map { pollfd(fd: $0.fd, events: Int16(POLLOUT), revents: 0) }
+            let waitMS = pollTimeoutMS(now: DispatchTime.now().uptimeNanoseconds, deadline: oldest.deadline)
             let ready = poll(&fds, nfds_t(fds.count), waitMS)
-            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
-            guard ready > 0 else { break }
-            var still: [(Int32, String, Int)] = []
-            for (index, entry) in waiting.enumerated() {
-                guard fds[index].revents != 0 else { still.append(entry); continue }
+            if ready < 0 && errno == EINTR { continue }
+            guard ready >= 0 else { break }
+            let now = DispatchTime.now().uptimeNanoseconds
+            var still: [PendingProbe] = []
+            for (entry, pfd) in zip(waiting, fds) {
+                guard pfd.revents != 0 else {
+                    if now < entry.deadline {
+                        still.append(entry)
+                    } else {
+                        close(entry.fd)
+                    }
+                    continue
+                }
                 var error: Int32 = 0
                 var length = socklen_t(MemoryLayout<Int32>.size)
-                let rc = getsockopt(entry.0, SOL_SOCKET, SO_ERROR, &error, &length)
-                close(entry.0)
-                guard rc == 0 else { continue }
-                if error == 0 {
-                    answered.append((entry.1, entry.2, true))
-                } else if error == ECONNREFUSED && countRefusedAsAlive {
-                    answered.append((entry.1, entry.2, false))
+                let rc = getsockopt(entry.fd, SOL_SOCKET, SO_ERROR, &error, &length)
+                close(entry.fd)
+                if rc == 0, error == 0 || (error == ECONNREFUSED && countRefusedAsAlive) {
+                    answered.append((entry.address, entry.port, error == 0))
                 }
             }
             waiting = still

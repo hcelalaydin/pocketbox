@@ -108,7 +108,7 @@ final class PreviewPage: NSObject, WKNavigationDelegate {
     var currentURL: URL?
     var error: String?
     var autoReload = false
-    @ObservationIgnored private var requestedURL: URL?
+    @ObservationIgnored private var retryURL: URL?
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -121,17 +121,21 @@ final class PreviewPage: NSObject, WKNavigationDelegate {
     }
 
     func load(_ url: URL) {
-        requestedURL = url
+        retryURL = url
         error = nil
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
     func reload() {
-        if webView.url == nil || error != nil {
-            if let requestedURL { load(requestedURL) }
-        } else {
+        if error == nil, webView.url != nil {
             webView.reload()
+        } else if let retryURL {
+            load(retryURL)
         }
+    }
+
+    nonisolated static func retryTarget(for failure: NSError, currentURL: URL?, requestedURL: URL?) -> URL? {
+        (failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? currentURL ?? requestedURL
     }
 
     private func sync() {
@@ -148,6 +152,7 @@ final class PreviewPage: NSObject, WKNavigationDelegate {
         defer { sync() }
         let failure = error as NSError
         guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+        retryURL = Self.retryTarget(for: failure, currentURL: webView.url, requestedURL: retryURL)
         self.error = "\(error.localizedDescription)\nIs the server still running in a terminal tab?"
     }
 }

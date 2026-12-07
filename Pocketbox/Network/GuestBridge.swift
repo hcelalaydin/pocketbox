@@ -2,6 +2,12 @@ import Foundation
 import Observation
 import Network
 
+// PBHostResolver.m uses the generated Swift header to expose libresolv here.
+@objc(PBHostResolverReading)
+nonisolated protocol HostResolverReading {
+    static func currentServers() -> [String]
+}
+
 /// A small request/response channel between Linux and the app that does not
 /// depend on a terminal. A host folder is mounted at /run/pocketbox:
 ///
@@ -98,14 +104,11 @@ final class GuestBridge {
         }
     }
 
-    /// Name servers Linux uses (the file the runtime writes at boot and on network changes).
+    /// The host resolver configuration, using the same fallback as the runtime.
     nonisolated static func resolvers() -> [String] {
-        let url = AppPaths.defaultRootData.appending(path: "etc/resolv.conf")
-        guard let data = BridgeFiles.readRegularFile(url), let text = String(data: data, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: " ")
-            return parts.count >= 2 && parts[0] == "nameserver" ? String(parts[1]) : nil
-        }
+        let reader = NSClassFromString("PBHostResolver") as? any HostResolverReading.Type
+        let servers = reader?.currentServers() ?? []
+        return servers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : servers
     }
 
     // MARK: Requests

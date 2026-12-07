@@ -41,12 +41,12 @@ struct NetworkDevicesView: View {
     @State private var lastResult: (hosts: [LANScanner.Host], interface: NetworkSnapshot.Interface)?
     @State private var scannedPorts = false
     @State private var lastScan: Date?
-    @State private var scanTask: Task<Void, Never>?
+    @State private var activeScan: (id: UUID, task: Task<Void, Never>)?
 
     var body: some View {
         let primary = model.bridge.network.primary
         let result = lastResult?.interface == primary ? lastResult : nil
-        let scanning = scanTask != nil
+        let scanning = activeScan != nil
         List {
             Section {
                 HStack {
@@ -101,7 +101,10 @@ struct NetworkDevicesView: View {
         .navigationTitle("Network")
         .refreshable { await scan(ports: scannedPorts).value }
         .task { if lastScan == nil { await scan(ports: false).value } }
-        .onDisappear { scanTask?.cancel() }
+        .onDisappear {
+            activeScan?.task.cancel()
+            activeScan = nil
+        }
         .onChange(of: primary) { _, primary in
             if lastResult?.interface != primary { lastResult = nil }
         }
@@ -121,16 +124,19 @@ struct NetworkDevicesView: View {
 
     @discardableResult
     private func scan(ports: Bool) -> Task<Void, Never> {
-        if let scanTask { return scanTask }
+        if let activeScan { return activeScan.task }
         scannedPorts = ports
+        let id = UUID()
         let task = Task {
-            defer { scanTask = nil }
+            defer {
+                if activeScan?.id == id { activeScan = nil }
+            }
             let scanResult = await model.bridge.scanLAN(probePorts: ports)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeScan?.id == id else { return }
             lastResult = scanResult
             lastScan = Date()
         }
-        scanTask = task
+        activeScan = (id, task)
         return task
     }
 }
