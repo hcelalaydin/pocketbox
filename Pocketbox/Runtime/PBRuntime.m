@@ -93,6 +93,7 @@ static NSURL *FatalMessageURL(void) {
 @property (readwrite) BOOL booted;
 @property (readwrite, nullable) NSDate *bootDate;
 @property (readwrite) BOOL rootSwapCommitted;
+@property (readwrite, copy, nullable) NSString *projectsMountWarning;
 @property (copy, nullable) NSString *mountedRootPath;
 @property (nonatomic) dispatch_queue_t kernelQueue;
 @property (nonatomic) dispatch_queue_t ioQueue;
@@ -135,7 +136,7 @@ static PBTerminalChannel *pendingChannel;
         [delegate channel:self processDidExitWithCode:self.exitCode];
 }
 
-// Called by the kernel with the tty lock held, on a guest thread.
+// Guest tty writes arrive with the tty lock held on a guest thread.
 - (int)writeOutput:(const void *)buf length:(size_t)len {
     [_outputCondition lock];
     if (!NSThread.isMainThread) {
@@ -692,7 +693,7 @@ static int mkdir_p(const char *path) {
     return err == _EEXIST ? 0 : err;
 }
 
-static int write_guest_file(const char *path, NSData *contents, int mode) {
+static int write_guest_file(const char *path, NSData *contents, int mode, int openFlags) {
     char parent[MAX_PATH];
     strlcpy(parent, path, sizeof(parent));
     char *slash = strrchr(parent, '/');
@@ -700,7 +701,7 @@ static int write_guest_file(const char *path, NSData *contents, int mode) {
         *slash = '\0';
         mkdir_p(parent);
     }
-    struct fd *fd = generic_open(path, O_WRONLY_ | O_CREAT_ | O_TRUNC_, mode);
+    struct fd *fd = generic_open(path, O_WRONLY_ | O_CREAT_ | openFlags, mode);
     if (IS_ERR(fd))
         return (int) PTR_ERR(fd);
     const char *bytes = contents.bytes;
@@ -717,8 +718,21 @@ static int write_guest_file(const char *path, NSData *contents, int mode) {
     }
     fd_close(fd);
     if (err == 0)
-        generic_setattrat(AT_PWD, path, (struct attr) {.type = attr_mode, .mode = (mode_t_) mode}, true);
+        generic_setattrat(AT_PWD, path, (struct attr) {.type = attr_mode, .mode = (mode_t_) mode},
+                          !(openFlags & O_NOFOLLOW_));
     return err;
+}
+
+static void write_projects_warning(NSString *mountPoint, NSString *warning) {
+    struct statbuf stat;
+    if (generic_statat(AT_PWD, mountPoint.fileSystemRepresentation, &stat, false) < 0 || !S_ISDIR(stat.mode))
+        return;
+
+    NSString *path = [mountPoint stringByAppendingPathComponent:@"README-Pocketbox-Projects-Unavailable.txt"];
+    NSData *contents = [[warning stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    int err = write_guest_file(path.fileSystemRepresentation, contents, 0644, O_EXCL_ | O_NOFOLLOW_);
+    if (err < 0 && err != _EEXIST)
+        NSLog(@"Pocketbox: could not write the Projects warning (%d)", err);
 }
 
 static NSString *pack_args(NSArray<NSString *> *items, char *out, size_t size, NSString *label) {
@@ -829,18 +843,26 @@ static void PBPublishHostname(NSData *hostname) {
         stage = @"installing Pocketbox files";
         for (NSString *path in config.files) {
             NSNumber *mode = config.fileModes[path] ?: @0644;
-            int fileErr = write_guest_file(path.fileSystemRepresentation, config.files[path], mode.intValue);
+            int fileErr = write_guest_file(path.fileSystemRepresentation, config.files[path], mode.intValue, O_TRUNC_);
             if (fileErr < 0)
                 NSLog(@"Pocketbox: could not write %@ (%d)", path, fileErr);
         }
 
         if (config.projectsDirectory) {
             stage = @"mounting your projects folder";
-            mkdir_p(config.projectsMountPoint.fileSystemRepresentation);
-            int mountErr = do_mount(&realfs, config.projectsDirectory.fileSystemRepresentation,
-                                    config.projectsMountPoint.fileSystemRepresentation, "", 0);
-            if (mountErr < 0)
+            NSString *point = config.projectsMountPoint;
+            int mountErr = mkdir_p(point.fileSystemRepresentation);
+            if (mountErr >= 0)
+                mountErr = do_mount(&realfs, config.projectsDirectory.fileSystemRepresentation,
+                                    point.fileSystemRepresentation, "", 0);
+            if (mountErr < 0) {
                 NSLog(@"Pocketbox: projects mount failed (%d)", mountErr);
+                NSString *warning = @"Linux could not connect to the Projects folder in Files. "
+                                     @"Work saved to ~/projects stays inside Linux and is erased on reset. "
+                                     @"Close Pocketbox from the app switcher and reopen it to retry.";
+                self.projectsMountWarning = warning;
+                write_projects_warning(point, warning);
+            }
         }
 
         for (NSString *point in config.extraMounts) {
@@ -927,7 +949,7 @@ static void PBPublishHostname(NSData *hostname) {
         res_nclose(&res);
     if (written == 0)
         [conf appendString:@"nameserver 1.1.1.1\nnameserver 8.8.8.8\n"];
-    write_guest_file("/etc/resolv.conf", [conf dataUsingEncoding:NSUTF8StringEncoding], 0644);
+    write_guest_file("/etc/resolv.conf", [conf dataUsingEncoding:NSUTF8StringEncoding], 0644, O_TRUNC_);
 }
 
 - (void)refreshDNS {
@@ -1001,6 +1023,11 @@ static void PBPublishHostname(NSData *hostname) {
             return;
         }
         channel.pid = current->pid;
+        if (self.projectsMountWarning) {
+            NSString *notice = [NSString stringWithFormat:@"\r\nPocketbox: %@\r\n\r\n", self.projectsMountWarning];
+            NSData *data = [notice dataUsingEncoding:NSUTF8StringEncoding];
+            [channel writeOutput:data.bytes length:data.length];
+        }
         err = task_start(current);
         if (err < 0) {
             task_discard_unstarted(current);
@@ -1023,7 +1050,7 @@ static int write_guest_file_as_init(NSString *path, NSData *contents, int mode) 
     current = pid_get_task(1);
     if (current == NULL)
         return _ESRCH;
-    int err = write_guest_file(path.fileSystemRepresentation, contents, mode);
+    int err = write_guest_file(path.fileSystemRepresentation, contents, mode, O_TRUNC_);
     current = NULL;
     return err;
 }

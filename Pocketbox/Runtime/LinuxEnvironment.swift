@@ -25,6 +25,7 @@ final class LinuxEnvironment {
 
     private(set) var phase: Phase = .idle
     private(set) var alpineVersion: String = ""
+    private(set) var projectsMountWarning: String?
     /// Set when the kernel died during the previous launch.
     var lastCrashMessage: String? {
         didSet {
@@ -69,6 +70,10 @@ final class LinuxEnvironment {
     var loginShell: String {
         FileManager.default.fileExists(atPath: AppPaths.defaultRootData.appending(path: "bin/bash").path)
             ? "/bin/bash" : "/bin/sh"
+    }
+
+    var defaultStartDirectory: String {
+        projectsMountWarning == nil ? Self.projectsMountPoint : Self.home
     }
 
     // MARK: Start
@@ -145,14 +150,20 @@ final class LinuxEnvironment {
                 }
                 let release = (try? String(contentsOf: root.appending(path: "data/etc/alpine-release"), encoding: .utf8))?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let projectsMountWarning = runtime.projectsMountWarning
                 await MainActor.run {
-                    self?.alpineVersion = release
-                    self?.phase = .running
+                    self?.finishBoot(alpineVersion: release, projectsMountWarning: projectsMountWarning)
                 }
             } catch {
                 await MainActor.run { self?.phase = .failed(error.localizedDescription) }
             }
         }
+    }
+
+    func finishBoot(alpineVersion: String, projectsMountWarning: String?) {
+        self.alpineVersion = alpineVersion
+        self.projectsMountWarning = projectsMountWarning
+        phase = .running
     }
 
     /// Replaces the Linux system with the bundled image on the next launch.
@@ -189,9 +200,9 @@ final class LinuxEnvironment {
 
     // MARK: Processes
 
-    /// Environment for a new interactive session: defaults, then the user's
-    /// variables, then secrets from the Keychain.
-    func sessionEnvironment(startDirectory: String?, extra: [String: String] = [:]) -> [String] {
+    /// Environment for a new session, including user variables and per-launch overrides.
+    func sessionEnvironment(startDirectory: String?, extra: [String: String] = [:],
+                            runsCommand: Bool = false) throws -> [String] {
         var env: [String: String] = [
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
@@ -205,7 +216,7 @@ final class LinuxEnvironment {
             "BROWSER": "pocketbox-open",
             "POCKETBOX": "1",
         ]
-        env["PB_START_DIR"] = startDirectory ?? Self.projectsMountPoint
+        env["PB_START_DIR"] = startDirectory ?? defaultStartDirectory
         for variable in settings.variables where !variable.name.isEmpty {
             if variable.isSecret {
                 if let value = Keychain.get(variable.keychainKey) { env[variable.name] = value }
@@ -214,12 +225,30 @@ final class LinuxEnvironment {
             }
         }
         env.merge(extra) { _, new in new }
+        if let warning = projectsMountWarning {
+            if Self.isProjectsPath(startDirectory) || Self.isProjectsPath(env["PB_START_DIR"]) {
+                if runsCommand {
+                    throw NSError(domain: PBRuntimeErrorDomain, code: PBRuntimeErrorCode.spawnFailed.rawValue,
+                                  userInfo: [NSLocalizedDescriptionKey: warning])
+                }
+                env["PB_START_DIR"] = Self.home
+            }
+            // The runtime prints the warning in place of the usual Files greeting.
+            env["PB_QUIET"] = "1"
+        }
         return env.map { "\($0.key)=\($0.value)" }.sorted()
+    }
+
+    private static func isProjectsPath(_ path: String?) -> Bool {
+        guard let path else { return false }
+        return path == projectsMountPoint || path.hasPrefix(projectsMountPoint + "/")
     }
 
     /// Starts a login shell, optionally running `command` first.
     func spawnShell(command: String?, startDirectory: String?, columns: Int, rows: Int,
                     extraEnvironment: [String: String] = [:]) throws -> PBTerminalChannel {
+        let environment = try sessionEnvironment(startDirectory: startDirectory, extra: extraEnvironment,
+                                                 runsCommand: command != nil)
         let shell = loginShell
         var argv = [shell, "-l"]
         if let command, !command.isEmpty {
@@ -227,7 +256,7 @@ final class LinuxEnvironment {
             argv = [shell, "-lc", "\(command)\nexec \(shell) -l"]
         }
         return try PBRuntime.shared().spawn(argv,
-                                            environment: sessionEnvironment(startDirectory: startDirectory, extra: extraEnvironment),
+                                            environment: environment,
                                             columns: Int32(columns), rows: Int32(rows))
     }
 
@@ -241,6 +270,7 @@ final class LinuxEnvironment {
 
     /// Maps a guest path inside ~/projects to the host URL (for Files / Share).
     func hostURL(forGuestPath path: String) -> URL? {
+        guard projectsMountWarning == nil else { return nil }
         let mount = Self.projectsMountPoint
         if path == mount { return AppPaths.projects }
         guard path.hasPrefix(mount + "/") else { return nil }
@@ -253,6 +283,7 @@ final class LinuxEnvironment {
     }
 
     func guestPath(forHostURL url: URL) -> String? {
+        guard projectsMountWarning == nil else { return nil }
         let base = AppPaths.projects.standardizedFileURL.path
         let full = url.standardizedFileURL.path
         if full == base { return Self.projectsMountPoint }

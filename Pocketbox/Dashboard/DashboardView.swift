@@ -59,11 +59,21 @@ struct DashboardView: View {
     // MARK: Cards
 
     private var statusCard: some View {
-        Card(title: "Linux", symbol: "shippingbox") {
+        let warning = model.environment.projectsMountWarning
+        let healthy = model.environment.phase.isRunning && warning == nil
+        return Card(title: "Linux", symbol: "shippingbox") {
             HStack {
-                Circle().fill(model.environment.phase.isRunning ? Color.green : Color.orange).frame(width: 10, height: 10)
+                Circle().fill(healthy ? Color.green : Color.orange).frame(width: 10, height: 10)
                 Text(statusText).font(.headline)
                 Spacer()
+            }
+            if let warning {
+                Label {
+                    Text(warning)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                .font(.footnote)
             }
             if let boot = PBRuntime.shared().bootDate {
                 LabeledContent("Uptime") { Text(boot, style: .relative) }
@@ -79,7 +89,7 @@ struct DashboardView: View {
 
     private var statusText: String {
         switch model.environment.phase {
-        case .running: "Running"
+        case .running: model.environment.projectsMountWarning == nil ? "Running" : "Running with a warning"
         case .booting, .idle: "Starting"
         case .unpacking: "Setting up"
         case .failed: "Stopped"

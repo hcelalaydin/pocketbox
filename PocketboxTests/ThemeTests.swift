@@ -179,14 +179,21 @@ final class ThemeTests: XCTestCase {
     }
 
     @MainActor
-    func testAllThemesForSystemAppearanceResolvesAutomaticPaletteAndSwatches() throws {
-        let lightAutomatic = try XCTUnwrap(TerminalTheme.all(systemIsDark: false).first)
-        let darkAutomatic = try XCTUnwrap(TerminalTheme.all(systemIsDark: true).first)
+    func testThemePickerResolvesAutomaticPaletteAndSwatchesForSystemAppearance() throws {
+        let lightThemes = ThemePicker.themes(for: .light)
+        let darkThemes = ThemePicker.themes(for: .dark)
+        let lightAutomatic = try XCTUnwrap(lightThemes.first)
+        let darkAutomatic = try XCTUnwrap(darkThemes.first)
 
         XCTAssertEqual(lightAutomatic.id, TerminalTheme.automaticID)
+        XCTAssertEqual(lightAutomatic.background, TerminalTheme.paper.background)
+        XCTAssertEqual(lightAutomatic.foreground, TerminalTheme.paper.foreground)
         XCTAssertEqual(lightAutomatic.ansi, TerminalTheme.paper.ansi)
         XCTAssertEqual(darkAutomatic.id, TerminalTheme.automaticID)
+        XCTAssertEqual(darkAutomatic.background, TerminalTheme.midnight.background)
+        XCTAssertEqual(darkAutomatic.foreground, TerminalTheme.midnight.foreground)
         XCTAssertEqual(darkAutomatic.ansi, TerminalTheme.midnight.ansi)
+        XCTAssertEqual(lightThemes.dropFirst(), darkThemes.dropFirst())
 
         let lightTraits = UITraitCollection(userInterfaceStyle: .light)
         let darkTraits = UITraitCollection(userInterfaceStyle: .dark)

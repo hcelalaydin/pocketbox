@@ -3,6 +3,93 @@ import XCTest
 @testable import Pocketbox
 
 final class RuntimeTests: XCTestCase {
+    @MainActor
+    func testSuccessfulBootKeepsProjectsAsTheDefaultDirectory() throws {
+        try withIsolatedDefaults { defaults in
+            let environment = LinuxEnvironment(settings: EnvironmentSettings(), defaults: defaults)
+
+            environment.finishBoot(alpineVersion: "3.24.2", projectsMountWarning: nil)
+
+            XCTAssertTrue(environment.phase.isRunning)
+            XCTAssertNil(environment.projectsMountWarning)
+            let projects = LinuxEnvironment.projectsMountPoint
+            XCTAssertEqual(environment.defaultStartDirectory, projects)
+            let variables = try environment.sessionEnvironment(startDirectory: projects + "/app", runsCommand: true)
+            XCTAssertTrue(variables.contains("PB_START_DIR=\(projects)/app"))
+        }
+    }
+
+    @MainActor
+    func testProjectsMountFailureKeepsLinuxRunningWithAWarning() throws {
+        try withIsolatedDefaults { defaults in
+            let environment = LinuxEnvironment(settings: EnvironmentSettings(), defaults: defaults)
+            let warning = "Projects is disconnected from Files."
+
+            environment.finishBoot(alpineVersion: "3.24.2", projectsMountWarning: warning)
+
+            XCTAssertTrue(environment.phase.isRunning)
+            XCTAssertEqual(environment.projectsMountWarning, warning)
+            XCTAssertEqual(environment.defaultStartDirectory, LinuxEnvironment.home)
+            let variables = try environment.sessionEnvironment(startDirectory: nil)
+            XCTAssertTrue(variables.contains("PB_START_DIR=\(LinuxEnvironment.home)"))
+            XCTAssertTrue(variables.contains("PB_QUIET=1"))
+            XCTAssertNil(environment.hostURL(forGuestPath: LinuxEnvironment.projectsMountPoint + "/app"))
+            XCTAssertNil(environment.guestPath(forHostURL: AppPaths.documents.appending(path: "Projects/app")))
+        }
+    }
+
+    @MainActor
+    func testProjectShellsFallBackToHomeWhenTheProjectsMountFails() throws {
+        try withIsolatedDefaults { defaults in
+            let environment = LinuxEnvironment(settings: EnvironmentSettings(), defaults: defaults)
+            environment.finishBoot(alpineVersion: "3.24.2", projectsMountWarning: "Projects is disconnected from Files.")
+            let projects = LinuxEnvironment.projectsMountPoint
+
+            for directory in [projects, projects + "/app"] {
+                let variables = try environment.sessionEnvironment(startDirectory: directory)
+                XCTAssertTrue(variables.contains("PB_START_DIR=\(LinuxEnvironment.home)"), directory)
+                XCTAssertTrue(variables.contains("PB_QUIET=1"), directory)
+            }
+
+            let sibling = projects + "-backup"
+            let variables = try environment.sessionEnvironment(startDirectory: sibling, runsCommand: true)
+            XCTAssertTrue(variables.contains("PB_START_DIR=\(sibling)"))
+        }
+    }
+
+    @MainActor
+    func testCommandsInUnmountedProjectsFailWithTheMountWarning() throws {
+        try withIsolatedDefaults { defaults in
+            let environment = LinuxEnvironment(settings: EnvironmentSettings(), defaults: defaults)
+            let warning = "Projects is disconnected from Files."
+            environment.finishBoot(alpineVersion: "3.24.2", projectsMountWarning: warning)
+            let projects = LinuxEnvironment.projectsMountPoint
+
+            for directory in [projects, projects + "/app"] {
+                XCTAssertThrowsError(try environment.spawnShell(command: "exit 0", startDirectory: directory,
+                                                                columns: 80, rows: 24), directory) { error in
+                    XCTAssertEqual(error.localizedDescription, warning)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testEnvironmentOverrideCannotStartASessionInUnmountedProjects() throws {
+        try withIsolatedDefaults { defaults in
+            let environment = LinuxEnvironment(settings: EnvironmentSettings(), defaults: defaults)
+            let warning = "Projects is disconnected from Files."
+            environment.finishBoot(alpineVersion: "3.24.2", projectsMountWarning: warning)
+            let extra = ["PB_START_DIR": LinuxEnvironment.projectsMountPoint + "/app"]
+
+            let variables = try environment.sessionEnvironment(startDirectory: nil, extra: extra)
+            XCTAssertTrue(variables.contains("PB_START_DIR=\(LinuxEnvironment.home)"))
+            XCTAssertThrowsError(try environment.sessionEnvironment(startDirectory: nil, extra: extra, runsCommand: true)) {
+                XCTAssertEqual($0.localizedDescription, warning)
+            }
+        }
+    }
+
     func testSnapshotImportFromSavedLocationKeepsBothCopies() throws {
         try withTemporaryDirectory { directory in
             let source = directory.appending(path: "example.tar.gz")

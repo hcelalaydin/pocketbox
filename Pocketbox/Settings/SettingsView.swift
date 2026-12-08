@@ -128,7 +128,9 @@ struct SettingsView: View {
                     model.showToast("Close Pocketbox from the app switcher and open it again to finish.", symbol: "arrow.counterclockwise")
                 }
             } message: {
-                Text("Installed packages and settings inside Linux are deleted. Your ~/projects folder and snapshots are kept.")
+                Text(model.environment.projectsMountWarning == nil
+                     ? "Installed packages and settings inside Linux are deleted. Your ~/projects folder and snapshots are kept."
+                     : "Installed packages, settings, and files saved to ~/projects inside Linux are deleted. Your Projects folder in Files and snapshots are kept.")
             }
         }
         .task(id: scenePhase) {
@@ -155,9 +157,10 @@ extension AppearanceSettings {
 
 struct ThemePicker: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        List(TerminalTheme.all) { theme in
+        List(Self.themes(for: colorScheme)) { theme in
             Button {
                 model.appearance.themeID = theme.id
             } label: {
@@ -169,7 +172,7 @@ struct ThemePicker: View {
                         HStack(spacing: 3) {
                             ForEach(0..<8) { i in
                                 RoundedRectangle(cornerRadius: 2)
-                                    .fill(Color(uiColor: TerminalTheme.uiColor(theme.ansi[i + 1 < 8 ? i + 1 : 7])))
+                                    .fill(theme.ansiColor(at: min(i + 1, 7)))
                                     .frame(width: 12, height: 8)
                             }
                         }
@@ -185,6 +188,10 @@ struct ThemePicker: View {
             }
         }
         .navigationTitle("Theme")
+    }
+
+    static func themes(for colorScheme: ColorScheme) -> [TerminalTheme] {
+        TerminalTheme.all(systemIsDark: colorScheme == .dark)
     }
 }
 

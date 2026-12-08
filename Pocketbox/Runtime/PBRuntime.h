@@ -90,6 +90,8 @@ FOUNDATION_EXPORT NSErrorDomain const PBRuntimeErrorDomain;
 @property (readonly, nullable) NSDate *bootDate;
 /// True after a successful boot if the replacement was committed or none was needed.
 @property (readonly) BOOL rootSwapCommitted;
+/// Set if the host Projects folder could not be mounted. Read after a successful boot.
+@property (readonly, copy, nullable) NSString *projectsMountWarning;
 /// Console output (init and kernel messages). Main thread only.
 @property (readonly) NSString *consoleLog;
 
