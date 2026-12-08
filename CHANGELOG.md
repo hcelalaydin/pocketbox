@@ -22,6 +22,8 @@
 - Process lists load without blocking the dashboard, and the system console keeps its text selection when output is unchanged.
 - Settings preserve values when switching between plain variables and Keychain secrets, and show notification permission status.
 - Background processing uses the correct iOS task registration, and Session Journal shows errors where they occur.
+- Files opens with a Projects section: detected stack, git branch, and one-tap Open Terminal, Start Claude and Run Dev Server (static sites are served on 127.0.0.1 only, without dotfiles).
+- If the Projects folder cannot be connected to Linux, the Dashboard and new terminals say so, and commands refuse to run in the unconnected folder.
 
 ## 0.2.0 (unreleased)
 

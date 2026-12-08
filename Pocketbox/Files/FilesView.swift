@@ -44,7 +44,7 @@ struct FilesView: View {
     var body: some View {
         NavigationStack(path: $path) {
             FolderView(folder: location.url, guestPath: location.guestRoot.isEmpty ? "/" : location.guestRoot,
-                       readOnly: location.readOnly, isRoot: true, path: $path) {
+                       readOnly: location.readOnly, isRoot: true, isProjectsRoot: location == .projects, path: $path) {
                 VStack(spacing: 8) {
                     Picker("Location", selection: $location) {
                         ForEach(Location.allCases) { Text($0.title).tag($0) }
@@ -65,7 +65,8 @@ struct FilesView: View {
             }
             .id(location)
             .navigationDestination(for: FolderRoute.self) { route in
-                FolderView(folder: route.url, guestPath: route.guestPath, readOnly: route.readOnly, isRoot: false, path: $path) { EmptyView() }
+                FolderView(folder: route.url, guestPath: route.guestPath, readOnly: route.readOnly,
+                           isRoot: false, isProjectsRoot: false, path: $path) { EmptyView() }
             }
         }
         .onAppear(perform: openPendingPath)
@@ -99,7 +100,7 @@ struct FolderRoute: Hashable {
     let readOnly: Bool
 }
 
-struct FileEntry: Identifiable, Hashable {
+nonisolated struct FileEntry: Identifiable, Hashable, Sendable {
     let url: URL
     let isDirectory: Bool
     let isSymlink: Bool
@@ -135,6 +136,45 @@ struct FileEntry: Identifiable, Hashable {
     }
 }
 
+private nonisolated struct FolderSnapshot: Sendable {
+    let entries: [FileEntry]
+    let projects: [DetectedProject]
+    let errorMessage: String?
+
+    static func load(
+        folder: URL,
+        accessRoot: URL,
+        guestPath: String,
+        isProjectsRoot: Bool,
+        includeHidden: Bool
+    ) -> FolderSnapshot {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let entries: [FileEntry]
+        let errorMessage: String?
+        do {
+            let base = try ContainedFile(folder, in: accessRoot).url
+            entries = try FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: keys).map { url in
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                return FileEntry(
+                    url: folder.appending(component: url.lastPathComponent),
+                    isDirectory: values?.isDirectory ?? false,
+                    isSymlink: values?.isSymbolicLink ?? false,
+                    size: Int64(values?.fileSize ?? 0),
+                    modified: values?.contentModificationDate
+                )
+            }
+            errorMessage = nil
+        } catch {
+            entries = []
+            errorMessage = (error as? POSIXError)?.code == .ENOENT ? nil : error.localizedDescription
+        }
+        let projects = isProjectsRoot
+            ? ProjectDetector.scan(in: folder, guestRoot: guestPath, includeHidden: includeHidden)
+            : []
+        return FolderSnapshot(entries: entries, projects: projects, errorMessage: errorMessage)
+    }
+}
+
 struct FolderView<Header: View>: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
@@ -142,10 +182,12 @@ struct FolderView<Header: View>: View {
     let guestPath: String
     let readOnly: Bool
     let isRoot: Bool
+    let isProjectsRoot: Bool
     @Binding var path: NavigationPath
     @ViewBuilder let header: Header
 
     @State private var entries: [FileEntry] = []
+    @State private var projects: [DetectedProject] = []
     @State private var query = ""
     @AppStorage("files.showHidden") private var showHidden = false
     @AppStorage("files.sortByDate") private var sortByDate = false
@@ -161,6 +203,8 @@ struct FolderView<Header: View>: View {
     @State private var sharing: PreparedFile?
     @State private var showingShare = false
     @State private var progress: WorkProgress?
+    @State private var reloadTask: Task<Void, Never>?
+    @State private var reloadGeneration = 0
 
     private enum NewItemKind { case folder, file }
     private enum Presentation { case quickLook, share, zip }
@@ -230,20 +274,41 @@ struct FolderView<Header: View>: View {
 
     private var folderList: some View {
         let visibleEntries = filtered
+        let visibleProjects = isProjectsRoot ? ProjectDetector.filter(projects, query: query) : []
+        let visibility = ProjectDetector.sectionVisibility(
+            isProjectsRoot: isProjectsRoot,
+            query: query,
+            projectCount: visibleProjects.count,
+            entryCount: visibleEntries.count
+        )
         return List {
             if isRoot {
                 Section { header }
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
             }
-            Section {
-                if visibleEntries.isEmpty {
-                    emptyState.listRowBackground(Color.clear)
-                }
-                ForEach(visibleEntries) { row($0) }
-            } footer: {
-                if !readOnly && isRoot {
-                    Text("Tip: drag files here on iPad, or use the + menu to import from Files, iCloud Drive or other apps.")
+            if visibility.showProjects {
+                ProjectsHomeSection(
+                    projects: visibleProjects,
+                    onOpenFolder: openProjectFolder,
+                    onOpenTerminal: { openTerminal(in: $0.url, guestDirectory: $0.guestPath) },
+                    onStartClaude: { runProjectCommand(ProjectDetector.claudeCommand, title: "Claude · \($0.name)", in: $0) },
+                    onRunDevServer: { project, command in
+                        runProjectCommand(command, title: "\(project.name) server", in: project)
+                    },
+                    onNewFolder: startNewFolder
+                )
+            }
+            if visibility.showFiles {
+                Section {
+                    if visibleEntries.isEmpty {
+                        emptyState.listRowBackground(Color.clear)
+                    }
+                    ForEach(visibleEntries) { row($0) }
+                } footer: {
+                    if !readOnly && isRoot {
+                        Text("Tip: drag files here on iPad, or use the + menu to import from Files, iCloud Drive or other apps.")
+                    }
                 }
             }
         }
@@ -255,8 +320,12 @@ struct FolderView<Header: View>: View {
         .navigationTitle(isRoot ? "Files" : folder.lastPathComponent)
         .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
         .searchable(text: $query, prompt: "Filter this folder")
-        .refreshable { reload() }
+        .refreshable { await performReload() }
         .onAppear(perform: reload)
+        .onDisappear { reloadTask?.cancel() }
+        .onChange(of: showHidden) { _, _ in
+            if isProjectsRoot { reload() }
+        }
         .toolbar { toolbar }
     }
 
@@ -276,8 +345,9 @@ struct FolderView<Header: View>: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if !query.isEmpty {
-            ContentUnavailableView.search(text: query)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            ContentUnavailableView.search(text: trimmedQuery)
         } else {
             ContentUnavailableView {
                 Label(entries.isEmpty ? "This Folder Is Empty" : "No Visible Files", systemImage: "folder")
@@ -291,9 +361,10 @@ struct FolderView<Header: View>: View {
     }
 
     private var filtered: [FileEntry] {
-        entries.filter { entry in
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entries.filter { entry in
             (showHidden || !entry.name.hasPrefix(".")) &&
-            (query.isEmpty || entry.name.localizedCaseInsensitiveContains(query))
+            (trimmedQuery.isEmpty || entry.name.localizedCaseInsensitiveContains(trimmedQuery))
         }.sorted { a, b in
             if a.isDirectory != b.isDirectory { return a.isDirectory }
             if sortByDate, a.modified != b.modified { return (a.modified ?? .distantPast) > (b.modified ?? .distantPast) }
@@ -379,7 +450,7 @@ struct FolderView<Header: View>: View {
             if !readOnly {
                 Menu {
                     Button(action: startNewFile) { Label("New File", systemImage: "doc.badge.plus") }
-                    Button { newName = ""; newItem = .folder } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                    Button(action: startNewFolder) { Label("New Folder", systemImage: "folder.badge.plus") }
                     Button { importing = true } label: { Label("Import…", systemImage: "square.and.arrow.down") }
                 } label: { Label("Add", systemImage: "plus") }
                 .disabled(progress != nil)
@@ -405,18 +476,41 @@ struct FolderView<Header: View>: View {
     }
 
     private func reload() {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-        do {
-            let base = try ContainedFile(folder, in: accessRoot).url
-            entries = try FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: keys).map { url in
-                let values = try? url.resourceValues(forKeys: Set(keys))
-                return FileEntry(url: folder.appending(component: url.lastPathComponent),
-                                 isDirectory: values?.isDirectory ?? false, isSymlink: values?.isSymbolicLink ?? false,
-                                 size: Int64(values?.fileSize ?? 0), modified: values?.contentModificationDate)
+        reloadTask = startReload()
+    }
+
+    private func performReload() async {
+        let task = startReload()
+        reloadTask = task
+        await task.value
+    }
+
+    private func startReload() -> Task<Void, Never> {
+        reloadTask?.cancel()
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let folder = self.folder
+        let accessRoot = self.accessRoot
+        let guestPath = self.guestPath
+        let isProjectsRoot = self.isProjectsRoot
+        let includeHidden = self.showHidden
+
+        return Task {
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                FolderSnapshot.load(
+                    folder: folder,
+                    accessRoot: accessRoot,
+                    guestPath: guestPath,
+                    isProjectsRoot: isProjectsRoot,
+                    includeHidden: includeHidden
+                )
+            }.value
+            guard !Task.isCancelled, reloadGeneration == generation else { return }
+            entries = snapshot.entries
+            projects = snapshot.projects
+            if let message = snapshot.errorMessage {
+                errorMessage = message
             }
-        } catch {
-            entries = []
-            if (error as? POSIXError)?.code != .ENOENT { errorMessage = error.localizedDescription }
         }
     }
 
@@ -445,6 +539,24 @@ struct FolderView<Header: View>: View {
             let fd = try target.openDirectory()
             close(fd)
             model.newTab(directory: guestDirectory, in: scene)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func openProjectFolder(_ project: DetectedProject) {
+        guard let target = checked(project.url) else { return }
+        do {
+            let fd = try target.openDirectory()
+            close(fd)
+            path.append(FolderRoute(url: project.url, guestPath: project.guestPath, readOnly: readOnly))
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func runProjectCommand(_ command: String, title: String, in project: DetectedProject) {
+        guard let target = checked(project.url) else { return }
+        do {
+            let fd = try target.openDirectory()
+            close(fd)
+            model.runInNewTab(command, title: title, directory: project.guestPath, in: scene)
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -486,7 +598,7 @@ struct FolderView<Header: View>: View {
                 }
                 progress?.completed += 1
             }
-            reload()
+            await performReload()
             if failures.isEmpty {
                 model.showToast("Imported \(urls.count) item\(urls.count == 1 ? "" : "s")", symbol: "square.and.arrow.down")
             } else { errorMessage = failures.joined(separator: "\n") }
@@ -496,6 +608,11 @@ struct FolderView<Header: View>: View {
     private func startNewFile() {
         newName = ""
         newItem = .file
+    }
+
+    private func startNewFolder() {
+        newName = ""
+        newItem = .folder
     }
 
     private func createItem(_ kind: NewItemKind) {
@@ -538,7 +655,7 @@ struct FolderView<Header: View>: View {
             defer { progress = nil }
             do {
                 try await Task.detached(priority: .userInitiated) { try FilesTransfer.duplicate(source, in: root) }.value
-                reload()
+                await performReload()
             } catch { errorMessage = error.localizedDescription }
         }
     }
