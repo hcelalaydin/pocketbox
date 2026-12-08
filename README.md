@@ -28,7 +28,7 @@ Pocketbox is a SwiftUI app on top of the [ios-linuxkit](https://github.com/rcarm
 Requirements: Xcode 26 or newer, Homebrew, and `brew install meson ninja xcodegen`.
 
 ```sh
-git clone --recurse-submodules <this repo>
+git clone --recurse-submodules https://github.com/hcelalaydin/pocketbox.git
 cd IOS-Container-App
 xcodegen generate
 open Pocketbox.xcodeproj

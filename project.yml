@@ -148,8 +148,8 @@ targets:
           - _rdp._tcp
           - _pocketbox._tcp
         # Fill both in before anyone else gets a build (GPL source offer, App Review 5.1.1).
-        PBSourceCodeURL: ""
-        PBPrivacyPolicyURL: ""
+        PBSourceCodeURL: "https://github.com/hcelalaydin/pocketbox"
+        PBPrivacyPolicyURL: "https://github.com/hcelalaydin/pocketbox/blob/main/docs/review/PRIVACY.md"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
