@@ -8,62 +8,36 @@ struct KeyBar: View {
     let session: TerminalSession
     let model: AppModel
     let isVisible: Bool
+    @Environment(TerminalSheets.self) private var terminalSheets
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ScaledMetric(relativeTo: .subheadline) private var scaledKeySize: CGFloat = 36
     @State private var ctrl = false
     @State private var alt = false
-    @State private var showSnippets = false
 
-    private struct Key: Identifiable {
-        let label: String
-        let alternate: String
-        var id: String { label }
-
-        init(_ label: String, alternate: String) {
-            self.label = label
-            self.alternate = alternate
-        }
-    }
-
-    private let characters: [Key] = [
-        Key("|", alternate: "&"), Key("/", alternate: "\\"), Key("-", alternate: "_"), Key("~", alternate: "`"),
-        Key("$", alternate: "#"), Key("*", alternate: "%"), Key("\"", alternate: "'"), Key("{", alternate: "}"),
-        Key("[", alternate: "]"), Key("(", alternate: ")"), Key("<", alternate: ">"), Key("=", alternate: "+"),
-        Key(";", alternate: ":"), Key("!", alternate: "?"), Key("@", alternate: "^"),
-    ]
+    private var keySize: CGFloat { min(60, max(44, scaledKeySize)) }
+    private var theme: TerminalTheme { model.appearance.theme }
+    private var barBackground: SwiftUI.Color { SwiftUI.Color(uiColor: TerminalTheme.uiColor(theme.background)) }
+    private var keyForeground: SwiftUI.Color { SwiftUI.Color(uiColor: TerminalTheme.uiColor(theme.foreground)) }
 
     var body: some View {
+        let layout = KeyBarLayout(codingAgentKeys: model.appearance.codingAgentKeys)
         HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    keyButton("esc", accessibility: "Escape") { press("\u{1b}") }
-                    keyButton("tab", symbol: "arrow.right.to.line", accessibility: "Tab") { press("\t") }
-                    toggleButton("ctrl", isOn: ctrl, accessibility: "Control") {
-                        session.terminalView.controlModifier.toggle()
-                    }
-                    toggleButton("alt", isOn: alt, accessibility: "Option") {
-                        session.terminalView.metaModifier.toggle()
-                    }
-                    keyButton("↑", symbol: "arrow.up", accessibility: "Up arrow") { arrow(.up) }
-                    keyButton("↓", symbol: "arrow.down", accessibility: "Down arrow") { arrow(.down) }
-                    keyButton("←", symbol: "arrow.left", accessibility: "Left arrow") { arrow(.left) }
-                    keyButton("→", symbol: "arrow.right", accessibility: "Right arrow") { arrow(.right) }
-                    keyButton("^C", accessibility: "Interrupt, Control C") { tap(); session.interrupt() }
-                    ForEach(characters) { alternateKey($0) }
+                HStack(spacing: 4) {
+                    ForEach(layout.keys, content: keyView)
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 4)
             }
-            Divider().frame(height: 26)
-            HStack(spacing: 4) {
-                iconButton("doc.on.clipboard", "Paste") { session.paste() }
-                iconButton("bolt", "Snippets") { showSnippets = true }
-                iconButton("keyboard.chevron.compact.down", "Hide keyboard") {
-                    session.terminalView.dismissKeyboard()
-                }
-            }
-            .padding(.trailing, 6)
+            Rectangle()
+                .fill(keyForeground.opacity(0.25))
+                .frame(width: 1, height: 26)
+                .accessibilityHidden(true)
+            actions
         }
-        .frame(height: 48)
-        .background(.bar)
-        .frame(height: isVisible ? 48 : 0)
+        .frame(height: keySize + 4)
+        .background(barBackground)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .frame(height: isVisible ? keySize + 4 : 0)
         .clipped()
         .allowsHitTesting(isVisible)
         .accessibilityHidden(!isVisible)
@@ -76,9 +50,37 @@ struct KeyBar: View {
                                                         object: session.terminalView)) { _ in
             syncModifiers()
         }
-        .sheet(isPresented: $showSnippets) {
-            SnippetPicker(session: session, model: model)
-                .presentationDetents([.medium, .large])
+    }
+
+    private var actions: some View {
+        HStack(spacing: sizeClass == .compact ? 0 : 4) {
+            if sizeClass == .compact {
+                Menu {
+                    clipboardAndSnippetButtons(iconOnly: false)
+                } label: {
+                    actionIcon("ellipsis.circle")
+                }
+                .accessibilityLabel("Key Bar Actions")
+            } else {
+                clipboardAndSnippetButtons(iconOnly: true)
+            }
+            actionButton("keyboard.chevron.compact.down", "Hide keyboard", iconOnly: true) {
+                session.terminalView.dismissKeyboard()
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 4)
+    }
+
+    @ViewBuilder
+    private func clipboardAndSnippetButtons(iconOnly: Bool) -> some View {
+        actionButton("doc.on.clipboard", "Paste", iconOnly: iconOnly) { session.paste() }
+        actionButton("paperclip", "Attach Image", iconOnly: iconOnly) {
+            terminalSheets.presented = .attachImage(session.id)
+        }
+        .disabled(!session.isAlive || session.status != .running)
+        actionButton("bolt", "Snippets", iconOnly: iconOnly) {
+            terminalSheets.presented = .snippets(session.id)
         }
     }
 
@@ -98,7 +100,7 @@ struct KeyBar: View {
         let terminal = session.terminalView
         var output = text
         if terminal.controlModifier, let scalar = text.unicodeScalars.first, text.unicodeScalars.count == 1 {
-            output = Self.control(for: scalar) ?? text
+            output = KeyBarLayout.control(for: scalar) ?? text
             terminal.controlModifier = false
         }
         if terminal.metaModifier {
@@ -113,59 +115,80 @@ struct KeyBar: View {
         session.sendArrow(direction)
     }
 
-    /// Ctrl + key: letters map to 0x01...0x1A, plus the usual punctuation.
-    static func control(for scalar: Unicode.Scalar) -> String? {
-        let value = scalar.value
-        switch scalar {
-        case "a"..."z": return String(UnicodeScalar(value - 96)!)
-        case "A"..."Z": return String(UnicodeScalar(value - 64)!)
-        case "[": return "\u{1b}"
-        case "\\": return "\u{1c}"
-        case "]": return "\u{1d}"
-        case "^", "~": return "\u{1e}"
-        case "_", "-", "/": return "\u{1f}"
-        case "@", " ": return "\u{00}"
-        default: return nil
-        }
-    }
-
     // MARK: Buttons
 
-    private func alternateKey(_ key: Key) -> some View {
-        keyCap(key.label, alternate: key.alternate)
+    @ViewBuilder
+    private func keyView(_ key: KeyBarLayout.Key) -> some View {
+        switch key {
+        case .control:
+            toggleButton(key, isOn: ctrl) { session.terminalView.controlModifier.toggle() }
+        case .option:
+            toggleButton(key, isOn: alt) { session.terminalView.metaModifier.toggle() }
+        case .up: keyButton(key) { arrow(.up) }
+        case .down: keyButton(key) { arrow(.down) }
+        case .left: keyButton(key) { arrow(.left) }
+        case .right: keyButton(key) { arrow(.right) }
+        case .character(let text, let alternate): alternateKey(key, text: text, alternate: alternate)
+        case .escape, .tab:
+            if let bytes = KeyBarLayout.bytes(for: key) {
+                keyButton(key) { press(String(decoding: bytes, as: UTF8.self)) }
+            }
+        default:
+            if let bytes = KeyBarLayout.bytes(for: key) {
+                keyButton(key) {
+                    tap()
+                    let terminal = session.terminalView
+                    terminal.controlModifier = false
+                    terminal.metaModifier = false
+                    syncModifiers()
+                    terminal.send(bytes)
+                }
+            }
+        }
+    }
+
+    private func alternateKey(_ key: KeyBarLayout.Key, text: String, alternate: String) -> some View {
+        keyCap(key, alternate: alternate)
             .overlay {
-                AlternateKeyTouchTarget(primary: { press(key.label) }, alternate: { press(key.alternate) })
+                AlternateKeyTouchTarget(primary: { press(text) }, alternate: { press(alternate) })
                     .accessibilityHidden(true)
             }
-            .accessibilityLabel(key.label)
+            .accessibilityLabel(key.label.spoken)
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { press(key.label) }
-            .accessibilityAction(named: Text("Type \(key.alternate)")) { press(key.alternate) }
+            .accessibilityAction { press(text) }
+            .accessibilityAction(named: Text("Type \(alternate)")) { press(alternate) }
     }
 
-    private func keyButton(_ label: String, symbol: String? = nil, accessibility: String? = nil,
-                           action: @escaping () -> Void) -> some View {
+    private func keyButton(_ key: KeyBarLayout.Key, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            keyCap(label, symbol: symbol)
+            keyCap(key)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(accessibility ?? label)
+        .accessibilityLabel(key.label.spoken)
     }
 
-    private func keyCap(_ label: String, symbol: String? = nil, alternate: String? = nil) -> some View {
-        Group {
-            if let symbol {
-                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+    private func keyCap(_ key: KeyBarLayout.Key, alternate: String? = nil, isSelected: Bool = false) -> some View {
+        let label = key.label
+        return Group {
+            if let symbol = label.symbol {
+                Image(systemName: symbol).font(.subheadline.weight(.semibold))
             } else {
-                Text(label).font(.system(size: 15, weight: .medium, design: .monospaced))
+                Text(label.title).font(.subheadline.monospaced().weight(.medium))
             }
         }
-        .frame(minWidth: 44, minHeight: 44)
-        .background(Color(uiColor: .secondarySystemFill), in: .rect(cornerRadius: 8))
+        // Keep the cap visible at the edge without drawing a cropped label.
+        .scrollTransition(.animated(.linear(duration: 0)).threshold(.visible(1)), axis: .horizontal) { content, phase in
+            content.opacity(phase.isIdentity ? 1 : 0)
+        }
+        .padding(.horizontal, 8)
+        .frame(minWidth: keySize, minHeight: keySize)
+        .foregroundStyle(isSelected ? barBackground : keyForeground)
+        .background(isSelected ? SwiftUI.Color(uiColor: TerminalTheme.uiColor(theme.cursor)) : keyForeground.opacity(0.10),
+                    in: .rect(cornerRadius: 8))
         .overlay(alignment: .topTrailing) {
             if let alternate {
                 Text(alternate).font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(keyForeground.opacity(0.85))
                     .padding(4)
                     .accessibilityHidden(true)
             }
@@ -173,38 +196,41 @@ struct KeyBar: View {
         .contentShape(Rectangle())
     }
 
-    private func toggleButton(_ label: String, isOn: Bool, accessibility: String,
+    private func toggleButton(_ key: KeyBarLayout.Key, isOn: Bool,
                               action: @escaping () -> Void) -> some View {
         Button {
             tap()
             action()
             syncModifiers()
         } label: {
-            Text(label)
-                .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                .frame(minWidth: 44, minHeight: 44)
-                .foregroundStyle(isOn ? Color.white : Color.primary)
-                .background(isOn ? Color.accentColor : Color(uiColor: .secondarySystemFill),
-                            in: .rect(cornerRadius: 8))
-                .contentShape(Rectangle())
+            keyCap(key, isSelected: isOn)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(accessibility)
+        .accessibilityLabel(key.label.spoken)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 
-    private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
+    private func actionButton(_ symbol: String, _ title: String, iconOnly: Bool,
+                              action: @escaping () -> Void) -> some View {
         Button {
             tap()
             action()
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            if iconOnly {
+                actionIcon(symbol)
+            } else {
+                Label(title, systemImage: symbol)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .accessibilityLabel(title)
+    }
+
+    private func actionIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(keyForeground)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
     }
 }
 

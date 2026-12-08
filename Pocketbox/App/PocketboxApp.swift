@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct PocketboxApp: App {
@@ -12,7 +13,10 @@ struct PocketboxApp: App {
             WindowRoot(initialSessionID: sessionID)
                 .environment(model)
                 .tint(Color.accentColor)
-                .task { model.launch() }
+                .task {
+                    model.launch()
+                    await TerminalAttachments.launchPrune.value
+                }
                 .onChange(of: model.environment.phase) { _, phase in
                     if phase.isRunning { model.linuxDidStart() }
                 }
@@ -28,6 +32,26 @@ struct PocketboxApp: App {
     }
 }
 
+/// The terminal action sheet shown in a single window.
+@Observable
+final class TerminalSheets {
+    enum Sheet: Hashable, Identifiable {
+        case attachImage(UUID)
+        case findInOutput(UUID)
+        case snippets(UUID)
+
+        var id: Self { self }
+
+        var sessionID: UUID {
+            switch self {
+            case .attachImage(let id), .findInOutput(let id), .snippets(let id): id
+            }
+        }
+    }
+
+    var presented: Sheet?
+}
+
 /// One window: owns its SceneState and registers it with the app.
 struct WindowRoot: View {
     @Environment(AppModel.self) private var model
@@ -37,9 +61,26 @@ struct WindowRoot: View {
     @State private var scene = SceneState()
 
     var body: some View {
+        @Bindable var terminalSheets = scene.terminalSheets
+        let sheetSessionIsMissing = terminalSheets.presented.map { model.sessions.session($0.sessionID) == nil } ?? false
         RootView()
             .environment(scene)
+            .environment(terminalSheets)
             .focusedSceneValue(\.sceneState, scene)
+            .sheet(item: $terminalSheets.presented) { sheet in
+                if let session = model.sessions.session(sheet.sessionID) {
+                    switch sheet {
+                    case .attachImage: AttachImageSheet(session: session)
+                    case .findInOutput: FindInOutput(session: session)
+                    case .snippets:
+                        SnippetPicker(session: session, model: model)
+                            .presentationDetents([.medium, .large])
+                    }
+                }
+            }
+            .onChange(of: sheetSessionIsMissing, initial: true) { _, missing in
+                if missing { terminalSheets.presented = nil }
+            }
             .onAppear {
                 if let initialSessionID, model.sessions.session(initialSessionID) != nil {
                     scene.selectedID = initialSessionID
@@ -64,6 +105,18 @@ struct PocketboxCommands: Commands {
     let model: AppModel
     @FocusedValue(\.sceneState) private var scene
 
+    private var sceneWithoutSheet: SceneState? {
+        guard let scene, model.hasCompletedOnboarding, scene.browserURL == nil,
+              !scene.showGuides, !scene.showPalette, scene.shareText == nil,
+              scene.terminalSheets.presented == nil else { return nil }
+        return scene
+    }
+
+    private var findSessionID: UUID? {
+        guard let scene = sceneWithoutSheet, scene.tab == .terminal else { return nil }
+        return model.sessions.session(scene.focusedSessionID)?.id
+    }
+
     var body: some Commands {
         CommandGroup(after: .newItem) {
             Button("New Tab") { model.newTab(in: scene) }
@@ -84,8 +137,18 @@ struct PocketboxCommands: Commands {
             .keyboardShortcut("w", modifiers: .command)
         }
         CommandMenu("Terminal") {
-            Button("Command Palette") { scene?.showPalette = true }
-                .keyboardShortcut("k", modifiers: .command)
+            Button("Command Palette") {
+                guard let scene = sceneWithoutSheet, canPresent(in: scene) else { return }
+                scene.showPalette = true
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(sceneWithoutSheet == nil)
+            Button("Find in Output") {
+                guard let scene, let id = findSessionID, canPresent(in: scene) else { return }
+                scene.terminalSheets.presented = .findInOutput(id)
+            }
+            .keyboardShortcut(findSessionID == nil ? nil : KeyboardShortcut("f", modifiers: .command))
+            .disabled(findSessionID == nil)
             Button("Send Escape") { model.sessions.session(scene?.focusedSessionID)?.send(text: "\u{1b}") }
                 .keyboardShortcut(".", modifiers: .command)
             Button("Interrupt (Ctrl-C)") { model.sessions.session(scene?.focusedSessionID)?.interrupt() }
@@ -123,6 +186,12 @@ struct PocketboxCommands: Commands {
             Button("Recipes") { scene?.tab = .recipes }.keyboardShortcut("4", modifiers: [.command, .option])
             Button("Settings") { scene?.tab = .settings }.keyboardShortcut(",", modifiers: .command)
         }
+    }
+
+    private func canPresent(in scene: SceneState) -> Bool {
+        // Check the presenter at invocation time for local editors, alerts, and sheet transitions.
+        guard let root = scene.window?.rootViewController else { return false }
+        return root.presentedViewController == nil && root.transitionCoordinator == nil
     }
 
     private func select(step: Int) {

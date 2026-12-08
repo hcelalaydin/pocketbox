@@ -4,6 +4,7 @@ import SwiftUI
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
+    @Environment(TerminalSheets.self) private var terminalSheets
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @FocusState private var searchFocused: Bool
@@ -29,6 +30,15 @@ struct CommandPalette: View {
             model.runInNewTab("pocketbox-lan-scan", title: "Network scan", directory: nil, in: scene)
         })
         if let session {
+            if session.isAlive, session.status == .running {
+                items.append(Item(id: "attach", title: "Attach Image", subtitle: nil, symbol: "paperclip", section: "Actions") {
+                    scene.tab = .terminal
+                    terminalSheets.presented = .attachImage(session.id)
+                })
+            }
+            items.append(Item(id: "find", title: "Find in Output", subtitle: "⌘F", symbol: "magnifyingglass", section: "Actions") {
+                terminalSheets.presented = .findInOutput(session.id)
+            })
             items.append(Item(id: "ctrlc", title: "Interrupt current command", subtitle: "Ctrl-C", symbol: "stop.circle", section: "Actions") { session.interrupt() })
             items.append(Item(id: "clear", title: "Clear screen", subtitle: "⌘⇧K", symbol: "eraser", section: "Actions") { session.clearScreen() })
             items.append(Item(id: "restart", title: "Restart shell in this tab", subtitle: nil, symbol: "arrow.clockwise", section: "Actions") { session.restart() })
@@ -86,7 +96,7 @@ struct CommandPalette: View {
                                 } label: {
                                     Label {
                                         VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.title).foregroundStyle(.primary).lineLimit(1)
+                                            Text(item.title).foregroundStyle(.primary).lineLimit(2)
                                             if let subtitle = item.subtitle, !subtitle.isEmpty {
                                                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                             }

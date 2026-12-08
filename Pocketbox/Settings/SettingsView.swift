@@ -24,15 +24,19 @@ struct SettingsView: View {
                         LabeledContent("Text size", value: "\(Int(appearance.fontSize)) pt")
                     }
                     Toggle("Keep screen awake", isOn: $appearance.keepScreenAwake)
-                    Toggle("Key bar haptics", isOn: $appearance.hapticKeys)
                     Toggle("Option key sends Meta", isOn: $appearance.optionAsMeta)
-                    Toggle("Hide key bar with a hardware keyboard", isOn: $appearance.hideKeyBarWithKeyboard)
                     NavigationLink("Snippets") { SnippetsEditor() }
                 }
                 .onChange(of: appearance.themeID) { _, _ in model.sessions.applyAppearance() }
                 .onChange(of: appearance.font) { _, _ in model.sessions.applyAppearance() }
                 .onChange(of: appearance.fontSize) { _, _ in model.sessions.applyAppearance() }
                 .onChange(of: appearance.optionAsMeta) { _, _ in model.sessions.applyAppearance() }
+
+                Section("Key Bar") {
+                    Toggle("Coding agent keys", isOn: $appearance.codingAgentKeys)
+                    Toggle("Key bar haptics", isOn: $appearance.hapticKeys)
+                    Toggle("Hide key bar with a hardware keyboard", isOn: $appearance.hideKeyBarWithKeyboard)
+                }
 
                 Section {
                     Toggle("Open links inside Pocketbox", isOn: $appearance.openLinksInApp)
@@ -129,6 +133,22 @@ struct SettingsView: View {
         }
         .task(id: scenePhase) {
             if scenePhase == .active { await notifier.refreshSystemPermission() }
+        }
+    }
+}
+
+extension AppearanceSettings {
+    private static let codingAgentKeysKey = "terminal.codingAgentKeys"
+
+    var codingAgentKeys: Bool {
+        get {
+            access(keyPath: \.codingAgentKeys)
+            return UserDefaults.standard.object(forKey: Self.codingAgentKeysKey) as? Bool ?? true
+        }
+        set {
+            withMutation(keyPath: \.codingAgentKeys) {
+                UserDefaults.standard.set(newValue, forKey: Self.codingAgentKeysKey)
+            }
         }
     }
 }
