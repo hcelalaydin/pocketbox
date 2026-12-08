@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Tap a terminal notification to open its tab at the latest output.
+- Hidden tabs show an orange bell and a Show alert when a program needs attention. Claude Code and Codex can use the terminal bell.
+- Long command alerts include failure exit codes, and failed commands leave a red dot on hidden tabs until viewed.
+- The terminal uses a scrollable key bar with reliable sticky Ctrl and Alt, visible long-press alternatives, and larger touch targets.
+- Clear Screen preserves running terminal apps, multiline paste avoids accidental execution, and closing a busy tab asks for confirmation.
+- Subshells keep working-directory titles, and snippet save errors are shown without losing existing snippets.
+- The command palette focuses search, runs the first match on Return, and closes before recipe consent appears.
+- AI recipe consent works over sheets, and custom recipe editing and deletion are easier to navigate.
+- Onboarding shows progress and offers retry after boot failure. Machine name changes apply to the running Linux system.
+- The key bar adds shortcuts for coding agents, and Find in Output searches terminal scrollback.
+- Attach photos or clipboard images and insert their Linux paths at the prompt.
+- Automatic terminal themes follow Light and Dark Mode. App controls have stronger contrast and larger touch targets.
+- Wi-Fi scans cancel cleanly, handle large networks more reliably, and use system DNS. Dev-server previews retry after failed loads.
+- The file editor detects changes made by other programs, keeps the file open on ⌘S, and reports precise save errors.
+- File imports, duplicates, and archives run off the main thread. Hidden-file and sort preferences carry across folders.
+- Extracting and moving files asks before replacing existing items. File operations on a link leave its target intact.
+- Snapshot imports and restores preserve the current Linux system if they fail. Snapshot deletion asks for confirmation.
+- Process lists load without blocking the dashboard, and the system console keeps its text selection when output is unchanged.
+- Settings preserve values when switching between plain variables and Keychain secrets, and show notification permission status.
+- Background processing uses the correct iOS task registration, and Session Journal shows errors where they occur.
+
 ## 0.2.0 (unreleased)
 
 - Network: `ip addr` works (route netlink on), `ip route` synthesised, gateway/DNS in `/run/pocketbox/network`, `pocketbox-net`, native `pocketbox-lan-scan` (about 7 s for a /24), `pocketbox-discover` (Bonjour), nmap in connect mode, Network tools and SSH server recipes, Dashboard network card and device list.

@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import SwiftUI
 import UIKit
+import UserNotifications
 import GameController
 
 /// The app's single source of truth. Owns Linux, the tabs and every service,
@@ -16,9 +17,10 @@ final class AppModel {
 
     struct Toast: Identifiable, Equatable {
         let id = UUID()
-        var message: String
+        var message: AttributedString
         var symbol: String
         var actionTitle: String?
+        var sessionID: UUID?
         var action: (@MainActor () -> Void)?
         static func == (lhs: Toast, rhs: Toast) -> Bool { lhs.id == rhs.id }
     }
@@ -61,6 +63,7 @@ final class AppModel {
     /// Open windows. The most recently active one receives app-initiated actions.
     @ObservationIgnored private var scenes = NSHashTable<SceneState>.weakObjects()
     @ObservationIgnored private var activationOrder: [UUID] = []
+    @ObservationIgnored private var pendingRevealID: UUID?
     private(set) var activeSceneID: UUID?
 
     init() {
@@ -70,6 +73,8 @@ final class AppModel {
         bridge = GuestBridge(discovery: discovery)
         hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "onboarding.done")
         sessions.host = self
+        notifier.onOpenSession = { [weak self] id in self?.reveal(sessionID: id) }
+        UNUserNotificationCenter.current().delegate = notifier
         keepAlive.configure { [weak self] in (self?.sessions.busyCount ?? 0) > 0 }
         ports.onNewPort = { [weak self] port in self?.announce(port) }
         bridge.onOpenURL = { [weak self] url in self?.open(url, in: nil, fromProgram: true) }
@@ -92,7 +97,9 @@ final class AppModel {
     func register(_ scene: SceneState, phase: ScenePhase) {
         scenes.add(scene)
         if scene.selectedID == nil {
-            scene.selectedID = sessions.sessions.first { id in !allScenes.contains { $0 !== scene && $0.visibleSessionIDs.contains(id.id) } }?.id
+            scene.selectedID = sessions.sessions.first { session in
+                !allScenes.contains { $0 !== scene && $0.displayedSessionIDs.contains(session.id) }
+            }?.id
                 ?? sessions.sessions.last?.id
         }
         setPhase(phase, for: scene)
@@ -113,6 +120,10 @@ final class AppModel {
         scene.phase = phase
         if becameActive { recordActivation(of: scene) }
         updateActiveScene()
+        if becameActive, let id = pendingRevealID {
+            pendingRevealID = nil
+            reveal(sessionID: id)
+        }
         updateVisibility()
     }
 
@@ -145,12 +156,28 @@ final class AppModel {
     /// The window that shows app-wide questions.
     func isActive(_ scene: SceneState) -> Bool { activeSceneID == scene.id }
 
-    /// Marks which sessions are on screen somewhere (for unseen-output dots).
+    /// Handles notification taps and the Show action in session toasts.
+    func reveal(sessionID: UUID) {
+        guard let session = sessions.session(sessionID) else { return }
+        guard let scene = target(nil), isActive(scene) else {
+            // iOS can deliver a tap before the window becomes active.
+            pendingRevealID = sessionID
+            return
+        }
+        scene.reveal(sessionID)
+        session.terminalView.scroll(toPosition: 1)
+        updateVisibility()
+    }
+
+    /// Marks which sessions are on screen somewhere and dismisses their alerts.
     func updateVisibility() {
         let visible = allScenes.reduce(into: Set<UUID>()) { ids, scene in
             if scene.phase != .background { ids.formUnion(scene.visibleSessionIDs) }
         }
         for session in sessions.sessions { session.isVisible = visible.contains(session.id) }
+        if let id = toast?.sessionID, visible.contains(id) || sessions.session(id) == nil {
+            setToast(nil)
+        }
     }
 
     func isOnScreen(_ session: TerminalSession) -> Bool {
@@ -159,6 +186,22 @@ final class AppModel {
         return allScenes.contains { scene in
             scene.phase != .background && scene.window === window && scene.visibleSessionIDs.contains(session.id)
         }
+    }
+
+    enum SessionAlertDelivery {
+        case visibleTerminal, toast, notification
+
+        init(applicationState: UIApplication.State, isOnScreen: Bool) {
+            guard applicationState == .active else {
+                self = .notification
+                return
+            }
+            self = isOnScreen ? .visibleTerminal : .toast
+        }
+    }
+
+    private func alertDelivery(for session: TerminalSession) -> SessionAlertDelivery {
+        SessionAlertDelivery(applicationState: UIApplication.shared.applicationState, isOnScreen: isOnScreen(session))
     }
 
     // MARK: Startup
@@ -447,12 +490,26 @@ final class AppModel {
     }
 
     func showToast(_ message: String, symbol: String = "info.circle", actionTitle: String? = nil,
+                   color: Color? = nil, sessionID: UUID? = nil,
                    action: (@MainActor () -> Void)? = nil) {
-        let toast = Toast(message: message, symbol: symbol, actionTitle: actionTitle, action: action)
-        withAnimation(.snappy) { self.toast = toast }
+        var styledMessage = AttributedString(message)
+        if let color { styledMessage.swiftUI.foregroundColor = color }
+        let toast = Toast(message: styledMessage, symbol: symbol, actionTitle: actionTitle,
+                          sessionID: sessionID, action: action)
+        setToast(toast)
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(actionTitle == nil ? 3 : 7))
-            if self?.toast?.id == toast.id { withAnimation(.snappy) { self?.toast = nil } }
+            if self?.toast?.id == toast.id { self?.setToast(nil) }
+        }
+    }
+
+    private func setToast(_ toast: Toast?) {
+        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .snappy) { self.toast = toast }
+    }
+
+    private func showSessionToast(_ message: String, symbol: String, sessionID: UUID, color: Color? = nil) {
+        showToast(message, symbol: symbol, actionTitle: "Show", color: color, sessionID: sessionID) { [weak self] in
+            self?.reveal(sessionID: sessionID)
         }
     }
 
@@ -489,29 +546,42 @@ extension AppModel: TerminalSessionHost {
         open(url, fromProgram: !userInitiated)
     }
 
-    func session(_ session: TerminalSession, finishedCommandAfter duration: TimeInterval) {
-        notifier.post(title: "Command finished", body: "\(session.title) finished after \(Formatting.duration(duration)).",
-                      sessionID: session.id)
-        if !isOnScreen(session) {
-            let sessionID = session.id
-            showToast("\(session.title) finished (\(Formatting.duration(duration)))",
-                      symbol: "checkmark.circle", actionTitle: "Show") { [weak self] in
-                guard let self, sessions.session(sessionID) != nil else { return }
-                target(nil)?.show(sessionID)
-                updateVisibility()
-            }
+    func session(_ session: TerminalSession, finishedCommandAfter duration: TimeInterval, exitCode: Int?) {
+        let delivery = alertDelivery(for: session)
+        guard delivery != .visibleTerminal else { return }
+        let failure = exitCode.flatMap { $0 == 0 ? nil : $0 }
+        let result = failure.map { "failed (exit \($0))" } ?? "finished"
+        let name = Notifier.sessionName(title: session.title, purpose: session.purpose)
+        let message = "\(name) \(result) after \(Formatting.duration(duration))"
+        if delivery == .toast {
+            showSessionToast(message, symbol: failure == nil ? "checkmark.circle" : "xmark.circle",
+                             sessionID: session.id, color: failure == nil ? nil : Self.failureTextColor)
+        } else {
+            notifier.post(title: failure == nil ? "Command finished" : "Command failed", body: message,
+                          sessionID: session.id)
         }
     }
+
+    private static let failureTextColor = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .systemRed : UIColor(red: 0.73, green: 0.13, blue: 0.16, alpha: 1)
+    })
 
     func session(_ session: TerminalSession, postedNotification title: String, body: String) {
         notifier.post(title: title.isEmpty ? session.title : title, body: body, sessionID: session.id)
     }
 
     func sessionRangBell(_ session: TerminalSession) {
-        if UIApplication.shared.applicationState == .active {
+        let delivery = alertDelivery(for: session)
+        if delivery == .visibleTerminal {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        guard session.noteAttentionBell() else { return }
+        let name = Notifier.sessionName(title: session.title, purpose: session.purpose)
+        if delivery == .toast {
+            showSessionToast("\(name) needs your attention", symbol: "bell.fill", sessionID: session.id)
         } else {
-            notifier.post(title: session.title, body: "Needs your attention.", sessionID: session.id)
+            notifier.post(title: name, body: "Needs your attention", sessionID: session.id)
         }
     }
 
@@ -522,8 +592,6 @@ extension AppModel: TerminalSessionHost {
         sessions.applyAppearance()
     }
 }
-
-import UserNotifications
 
 enum UNUserNotificationCenterBadge {
     @MainActor static func clear() {

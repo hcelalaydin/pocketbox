@@ -19,6 +19,8 @@ final class SceneState: Identifiable {
     var focusedPane: Pane = .primary
     var showPalette = false
     var showGuides = false
+    var shareText: String?
+    let terminalSheets = TerminalSheets()
     /// A guest directory the Files tab should open next ("Show in Files").
     var filesPath: String?
     /// Full in-app browser (SFSafariViewController) for web pages and sign-ins.
@@ -36,12 +38,18 @@ final class SceneState: Identifiable {
         focusedPane == .secondary && isWide ? (splitID ?? selectedID) : selectedID
     }
 
-    var visibleSessionIDs: Set<UUID> {
+    var displayedSessionIDs: Set<UUID> {
         guard tab == .terminal else { return [] }
         var ids: Set<UUID> = []
         if let selectedID { ids.insert(selectedID) }
         if isWide, let splitID { ids.insert(splitID) }
         return ids
+    }
+
+    var visibleSessionIDs: Set<UUID> {
+        guard browserURL == nil, !showPalette, !showGuides, shareText == nil,
+              terminalSheets.presented == nil else { return [] }
+        return displayedSessionIDs
     }
 
     func showInSplit(_ id: UUID) {
@@ -71,6 +79,17 @@ final class SceneState: Identifiable {
             if id == splitID { splitID = selectedID }
             selectedID = id
         }
+    }
+
+    /// Brings the actual terminal view into this window, even if another window holds it.
+    func reveal(_ id: UUID) {
+        browserURL = nil
+        showPalette = false
+        showGuides = false
+        shareText = nil
+        terminalSheets.presented = nil
+        show(id)
+        reclaimToken += 1
     }
 }
 

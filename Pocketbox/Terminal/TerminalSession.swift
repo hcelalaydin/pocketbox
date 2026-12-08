@@ -6,7 +6,7 @@ import UIKit
 /// Callbacks from a session to the rest of the app (notifications, Safari, haptics).
 protocol TerminalSessionHost: AnyObject {
     func session(_ session: TerminalSession, wantsToOpen url: URL, userInitiated: Bool)
-    func session(_ session: TerminalSession, finishedCommandAfter duration: TimeInterval)
+    func session(_ session: TerminalSession, finishedCommandAfter duration: TimeInterval, exitCode: Int?)
     func session(_ session: TerminalSession, postedNotification title: String, body: String)
     func sessionRangBell(_ session: TerminalSession)
     func sessionExited(_ session: TerminalSession)
@@ -53,12 +53,23 @@ final class TerminalSession: NSObject, Identifiable {
     var isStatusCardDismissed = false
     var pendingURL: URL?
     var hasUnseenOutput = false
+    private(set) var needsAttention = false
+    private(set) var hasUnseenFailure = false
     private(set) var hasKeyboardFocus = false
     /// On screen in some window.
-    var isVisible = false { didSet { if isVisible { hasUnseenOutput = false } } }
+    var isVisible = false {
+        didSet {
+            if isVisible {
+                hasUnseenOutput = false
+                needsAttention = false
+                hasUnseenFailure = false
+            }
+        }
+    }
 
     @ObservationIgnored let terminalView: SessionTerminalView
     @ObservationIgnored weak var host: TerminalSessionHost?
+    @ObservationIgnored private var lastAttentionAlert: ContinuousClock.Instant?
     @ObservationIgnored private var channel: PBTerminalChannel?
     @ObservationIgnored private var scanner = TerminalStreamScanner()
     @ObservationIgnored private var startupCommand: String?
@@ -122,6 +133,14 @@ final class TerminalSession: NSObject, Identifiable {
             (status == .running && launchedStartupCommand && activity.state == .unknown)
     }
 
+    /// Marks a hidden tab and returns whether to alert the user about this bell.
+    func noteAttentionBell(at now: ContinuousClock.Instant = .now) -> Bool {
+        needsAttention = true
+        if let lastAttentionAlert, now - lastAttentionAlert < .seconds(10) { return false }
+        lastAttentionAlert = now
+        return true
+    }
+
     // MARK: Lifecycle
 
     func start() {
@@ -149,6 +168,8 @@ final class TerminalSession: NSObject, Identifiable {
         channel = nil
         scanner = TerminalStreamScanner()
         activity = ShellActivity()
+        needsAttention = false
+        hasUnseenFailure = false
         resetProgress()
         let reset = UUID()
         progressReset = reset
@@ -287,13 +308,20 @@ extension TerminalSession: @preconcurrency PBTerminalChannelDelegate {
                 }
             case .applicationCursor:
                 break
-            case .promptStart, .promptEnd:
-                if let duration = activity.handle(event) {
-                    host?.session(self, finishedCommandAfter: duration)
-                }
+            case .promptStart, .promptEnd, .commandFinished:
+                handleShellEvent(event)
             }
         }
         if !isVisible { hasUnseenOutput = true }
+    }
+
+    func handleShellEvent(_ event: TerminalStreamEvent, now: Date = Date()) {
+        if activity.isBusy, case .commandFinished(let code?) = event, code != 0, !isVisible {
+            hasUnseenFailure = true
+        }
+        if let duration = activity.handle(event, now: now) {
+            host?.session(self, finishedCommandAfter: duration, exitCode: activity.lastExitCode)
+        }
     }
 
     func channel(_ channel: PBTerminalChannel, processDidExitWithCode code: Int32) {

@@ -37,4 +37,7 @@ Sign-in opens in Safari and returns to
 a local address inside Pocketbox. Keep
 the Session Journal on (or use Split
 View on iPad) while you sign in.
+
+Pocketbox uses Codex's terminal bell
+for approvals and finished turns.
 MSG

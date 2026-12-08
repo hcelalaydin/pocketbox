@@ -7,7 +7,8 @@ Pocketbox is a SwiftUI app on top of the [ios-linuxkit](https://github.com/rcarm
 ## What it does
 
 - **Terminal**: native renderer (SwiftTerm), tabs, a key bar with Esc, Tab, sticky Ctrl/Alt, arrows and long-press alternates, a ⌘K command palette, snippets, pinch-to-zoom, hardware keyboard shortcuts (⌘T, ⌘W, ⌘1 to ⌘9, ⌘+/⌘-), six themes, JetBrains Mono Nerd Font.
-- **Knows what is happening in each tab**: a spinner while a command runs, a progress card when a program reports progress (OSC 9;4), "finished after 2m 13s" toasts and notifications when you are elsewhere, tab titles from the working directory.
+- **Command status** shows a spinner while a command runs and a progress card for programs that report progress (OSC 9;4). Long command alerts include the exit code on failure. A red dot marks a failed command in a hidden tab until you view it. Tab titles follow the working directory.
+- **Agent alerts** show an orange bell on hidden tabs and offer Show when a terminal program rings the bell. Tap a background notification to open its tab at the latest output.
 - **Dev servers**: listening ports are detected automatically. A toast offers "Open in Safari"; the Dashboard lists them with Copy URL and a QR code for Wi-Fi access.
 - **Sign-in flows work**: `open`, `xdg-open` and `$BROWSER` inside Linux ask to open Safari, so `claude` and `codex` logins open the right page.
 - **Files**: `~/projects` is a real folder visible in the iOS Files app. The Files tab can import, export, zip, rename, edit code with a plain-text editor, Quick Look, drag and drop on iPad, and "Open Terminal Here".

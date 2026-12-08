@@ -53,6 +53,21 @@ pb_step "Checking that it starts"
 mkdir -p "$HOME/projects"
 claude --version || pb_fail "Claude Code is installed but did not start. Run the Doctor recipe and share its output."
 
+# Optional: let Pocketbox alert you when Claude Code rings the terminal bell.
+if ! claude config set --global preferredNotifChannel terminal_bell </dev/null >/dev/null 2>&1; then
+    # Newer versions use settings.json. Seed it only on a fresh install.
+    if ! (
+        umask 077
+        mkdir -p "$HOME/.claude" || exit 1
+        settings="$HOME/.claude/settings.json"
+        [ ! -e "$settings" ] && [ ! -L "$settings" ] || exit 1
+        set -C
+        printf '%s\n' '{"preferredNotifChannel":"terminal_bell"}' > "$settings"
+    ) 2>/dev/null; then
+        pb_info "For alerts, choose Terminal bell under Local notifications in Claude Code's /config."
+    fi
+fi
+
 pb_done "Claude Code is ready"
 cat <<'MSG'
 

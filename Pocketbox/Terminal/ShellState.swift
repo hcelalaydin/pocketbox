@@ -6,6 +6,8 @@ nonisolated enum TerminalStreamEvent: Equatable, Sendable {
     case promptStart
     /// OSC 133;B: the prompt is drawn; the user is typing a command.
     case promptEnd
+    /// OSC 133;D: the previous command ended, optionally with an exit code.
+    case commandFinished(Int?)
     /// OSC 6464;open;<url>: a guest program asked to open a URL.
     case openURL(String)
     /// DECCKM (ESC [ ? 1 h / l): arrow keys must use SS3 (application) or CSI form.
@@ -111,15 +113,20 @@ nonisolated struct TerminalStreamScanner: Sendable {
                 if !url.isEmpty { events.append(.openURL(url)) }
             }
         } else if text.hasPrefix("133;") {
-            let kind = text.dropFirst(4).prefix(1)
+            let fields = text.dropFirst(4).split(separator: ";", maxSplits: 2, omittingEmptySubsequences: false)
+            let kind = fields.first
             if kind == "A" {
                 events.append(.promptStart)
                 if endsProgressAtPrompt {
                     // Queue the removal in stream order with SwiftTerm's other progress reports.
                     output.append(contentsOf: "\u{1b}]9;4;0\u{07}".utf8)
                 }
+            } else if kind == "B" {
+                events.append(.promptEnd)
+            } else if kind == "D" {
+                let code = fields.count > 1 ? Int(fields[1]) : nil
+                events.append(.commandFinished(code))
             }
-            if kind == "B" { events.append(.promptEnd) }
         }
         if !swallow {
             output.append(0x1B)
@@ -181,34 +188,43 @@ nonisolated struct ShellActivity: Equatable, Sendable {
     }
 
     private(set) var state: State = .unknown
+    private(set) var lastExitCode: Int?
     /// Set when a command that ran at least `reportThreshold` seconds finishes.
     private(set) var lastFinished: (duration: TimeInterval, at: Date)?
     var reportThreshold: TimeInterval = 10
 
     init() {}
 
-    static func == (lhs: ShellActivity, rhs: ShellActivity) -> Bool { lhs.state == rhs.state }
+    static func == (lhs: ShellActivity, rhs: ShellActivity) -> Bool {
+        lhs.state == rhs.state && lhs.lastExitCode == rhs.lastExitCode
+    }
 
     var isBusy: Bool { if case .running = state { true } else { false } }
 
     /// Returns the duration of a command that just finished, if it was long enough to report.
     mutating func handle(_ event: TerminalStreamEvent, now: Date = Date()) -> TimeInterval? {
         switch event {
+        case .commandFinished(let code):
+            lastExitCode = code
+            return finish(now: now)
         case .promptStart:
-            defer { state = .atPrompt }
-            if case .running(let since) = state {
-                let duration = now.timeIntervalSince(since)
-                if duration >= reportThreshold {
-                    lastFinished = (duration, now)
-                    return duration
-                }
-            }
+            if isBusy { lastExitCode = nil }
+            return finish(now: now)
         case .promptEnd:
             state = .atPrompt
         default:
             break
         }
         return nil
+    }
+
+    private mutating func finish(now: Date) -> TimeInterval? {
+        defer { state = .atPrompt }
+        guard case .running(let since) = state else { return nil }
+        let duration = now.timeIntervalSince(since)
+        guard duration >= reportThreshold else { return nil }
+        lastFinished = (duration, now)
+        return duration
     }
 
     /// The user typed into the terminal. A Return at the prompt starts a command.

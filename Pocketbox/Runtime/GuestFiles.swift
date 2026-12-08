@@ -84,10 +84,11 @@ nonisolated enum GuestFiles {
 
     # Prompt: OSC 133 marks let the app know when a command starts and ends,
     # OSC 7 reports the working directory for tab titles and "Open in Files".
+    # Expand $? before the path helper runs to keep the last command's status.
     # Non-login subshells inherit PS1 and can call the installed helper.
     _pb_e=$(printf '\033')
     _pb_a=$(printf '\007')
-    PS1="\[${_pb_e}]133;A${_pb_a}${_pb_e}]7;file://pocketbox\$(\#(osc7HelperPath) \"\$PWD\")${_pb_a}\]\[${_pb_e}[1;32m\]\h\[${_pb_e}[0m\]:\[${_pb_e}[1;34m\]\w\[${_pb_e}[0m\]\\\$ \[${_pb_e}]133;B${_pb_a}\]"
+    PS1="\[${_pb_e}]133;D;\$?${_pb_a}${_pb_e}]133;A${_pb_a}${_pb_e}]7;file://pocketbox\$(\#(osc7HelperPath) \"\$PWD\")${_pb_a}\]\[${_pb_e}[1;32m\]\h\[${_pb_e}[0m\]:\[${_pb_e}[1;34m\]\w\[${_pb_e}[0m\]\\\$ \[${_pb_e}]133;B${_pb_a}\]"
     export PS1
 
     if [ -n "$PB_START_DIR" ] && [ -d "$PB_START_DIR" ]; then
@@ -135,6 +136,12 @@ nonisolated enum GuestFiles {
     # not offer, so every command would fail. Linux here already runs inside the
     # iOS app sandbox: it cannot reach anything outside Pocketbox.
     sandbox_mode = "danger-full-access"
+
+    # Pocketbox handles the bell even when the terminal has no focus reporting.
+    [tui]
+    notifications = ["approval-requested", "agent-turn-complete"]
+    notification_method = "bel"
+    notification_condition = "always"
 
     """
 

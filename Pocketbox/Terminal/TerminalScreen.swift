@@ -6,7 +6,7 @@ import UIKit
 struct TerminalScreen: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
-    @State private var shareText: String?
+    @Environment(TerminalSheets.self) private var terminalSheets
     @State private var pendingCloseID: UUID?
 
     private var focused: TerminalSession? { model.sessions.session(scene.focusedSessionID) }
@@ -16,6 +16,8 @@ struct TerminalScreen: View {
     }
 
     var body: some View {
+        let theme = model.appearance.theme
+        let background = Color(uiColor: TerminalTheme.uiColor(theme.background))
         NavigationStack {
             VStack(spacing: 0) {
                 if showsTabStrip {
@@ -30,11 +32,15 @@ struct TerminalScreen: View {
                         .id(focused.id)
                 }
             }
-            .background(model.appearance.theme.backgroundColor)
+            .background(background)
             .navigationTitle(focused?.title ?? "Terminal")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
-            .sheet(item: Binding(get: { shareText.map(ShareItem.init) }, set: { shareText = $0?.text })) { item in
+            .toolbarBackground(background, for: .navigationBar)
+            .toolbarBackgroundVisibility(.visible, for: .navigationBar)
+            .toolbarColorScheme(theme.isDark ? .dark : .light, for: .navigationBar)
+            .sheet(item: Binding(get: { scene.shareText.map(ShareItem.init) },
+                                 set: { scene.shareText = $0?.text })) { item in
                 ShareSheet(items: [item.text])
             }
             .confirmationDialog("Close running tab?", isPresented: Binding(
@@ -145,7 +151,12 @@ struct TerminalScreen: View {
                         Button { model.sessionRequestsFontSizeChange(-1) } label: { Label("Smaller Text", systemImage: "textformat.size.smaller") }
                     }
                     Section {
-                        Button { shareText = session.transcript() } label: { Label("Share Output", systemImage: "square.and.arrow.up") }
+                        Button { terminalSheets.presented = .findInOutput(session.id) } label: {
+                            Label("Find in Output", systemImage: "magnifyingglass")
+                        }
+                        Button { scene.shareText = session.transcript() } label: {
+                            Label("Share Output", systemImage: "square.and.arrow.up")
+                        }
                         if let dir = session.directory, model.environment.hostURL(forGuestPath: dir) != nil {
                             Button {
                                 scene.filesPath = dir
@@ -231,11 +242,16 @@ struct TerminalPane: View {
         }
         .overlay {
             if split && isFocused {
-                Rectangle().strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 1.5).allowsHitTesting(false)
+                let outline = Color(uiColor: TerminalTheme.uiColor(model.appearance.theme.focusOutline))
+                Rectangle().strokeBorder(outline, lineWidth: 1.5).allowsHitTesting(false)
             }
         }
         .simultaneousGesture(TapGesture().onEnded { if split { scene.focusedPane = pane } })
     }
+}
+
+extension TerminalTheme {
+    var focusOutline: UInt32 { isDark ? AccentPalette.darkAccent : AccentPalette.lightAccent }
 }
 
 private struct ShareItem: Identifiable {
@@ -247,6 +263,7 @@ private struct ShareItem: Identifiable {
 struct TabStrip: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onClose: (TerminalSession) -> Void
 
     var body: some View {
@@ -259,10 +276,10 @@ struct TabStrip: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 6)
             }
-            .onChange(of: scene.focusedSessionID) { _, id in
-                withAnimation { proxy.scrollTo(id) }
+            .onChange(of: scene.focusedSessionID, initial: true) { _, id in
+                guard let id else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut) { proxy.scrollTo(id) }
             }
         }
         .background(.bar)
@@ -272,36 +289,65 @@ struct TabStrip: View {
 struct TabChip: View {
     @Environment(AppModel.self) private var model
     @Environment(SceneState.self) private var scene
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
     @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+    @ScaledMetric(relativeTo: .footnote) private var titleWidth: CGFloat = 150
     let session: TerminalSession
     let index: Int
     let onClose: (TerminalSession) -> Void
 
     var body: some View {
         let focused = scene.focusedSessionID == session.id
-        let visible = scene.visibleSessionIDs.contains(session.id)
-        HStack(spacing: 6) {
-            indicator
-            Text(session.title)
-                .font(.footnote.weight(focused ? .semibold : .regular))
-                .lineLimit(1)
-                .frame(maxWidth: 150)
+        let displayed = scene.displayedSessionIDs.contains(session.id)
+        let closeInset: CGFloat = focused ? 12 : 0
+        let fill = focused ? Color.accentColor.opacity(0.18)
+            : displayed ? Color.accentColor.opacity(0.08) : Color(uiColor: .secondarySystemFill)
+        HStack(spacing: 0) {
+            Button { scene.show(session.id) } label: {
+                HStack(spacing: 6) {
+                    indicator.accessibilityHidden(true)
+                    Text(session.title)
+                        .font(.footnote.weight(focused ? .semibold : .regular))
+                        .lineLimit(1)
+                        .frame(maxWidth: titleWidth - closeInset)
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, focused ? 2 : 10)
+                .padding(.vertical, 10)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tab \(index + 1), \(session.title)")
+            .accessibilityValue(Text(accessibilityStatus))
+            .accessibilityAddTraits(focused ? .isSelected : [])
+            .accessibilityAction(named: Text("Close Tab")) { onClose(session) }
             if focused {
                 Button { onClose(session) } label: {
-                    Image(systemName: "xmark").font(.caption2.weight(.bold))
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .padding(.trailing, closeInset)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("Close \(session.title)")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(focused ? Color.accentColor.opacity(0.18) : visible ? Color.accentColor.opacity(0.08) : Color(uiColor: .secondarySystemFill), in: .capsule)
-        .overlay(Capsule().strokeBorder(focused ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1))
-        .contentShape(.capsule)
-        .onTapGesture { scene.show(session.id) }
+        .background {
+            Capsule()
+                .fill(fill)
+                .overlay {
+                    if focused {
+                        Capsule().strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1)
+                    }
+                }
+                .padding(.vertical, 6)
+                .padding(.trailing, closeInset)
+                .allowsHitTesting(false)
+        }
         .contextMenu {
             if scene.isWide {
                 Button {
@@ -321,24 +367,41 @@ struct TabChip: View {
             Button { session.restart() } label: { Label("Restart", systemImage: "arrow.clockwise") }
             Button(role: .destructive) { onClose(session) } label: { Label("Close", systemImage: "xmark") }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Tab \(index + 1), \(session.title)\(session.activity.isBusy ? ", running" : "")")
-        .accessibilityAddTraits(focused ? .isSelected : [])
-        .accessibilityAction(named: Text("Close Tab")) { onClose(session) }
+    }
+
+    private var accessibilityStatus: String {
+        var status: [String] = []
+        if session.needsAttention { status.append("Needs your attention") }
+        if session.hasUnseenFailure { status.append("Command failed") }
+        if session.activity.isBusy || session.progress != nil { status.append("Running") }
+        return status.joined(separator: ", ")
     }
 
     @ViewBuilder
     private var indicator: some View {
-        switch session.status {
-        case .exited, .failed:
-            Circle().fill(Color.red.opacity(0.8)).frame(width: 7, height: 7)
-        default:
-            if session.activity.isBusy || session.progress != nil {
-                ProgressView().controlSize(.mini)
-            } else if session.hasUnseenOutput {
-                Circle().fill(Color.accentColor).frame(width: 7, height: 7)
-            } else {
-                Circle().fill(Color.secondary.opacity(0.4)).frame(width: 7, height: 7)
+        if session.needsAttention || session.hasUnseenFailure {
+            HStack(spacing: 4) {
+                if session.needsAttention {
+                    Image(systemName: "bell.fill")
+                        .font(.caption)
+                        .foregroundStyle(colorScheme == .dark ? .orange : Color(red: 0.65, green: 0.33, blue: 0.04))
+                }
+                if session.hasUnseenFailure {
+                    Circle().fill(.red).frame(width: 7, height: 7)
+                }
+            }
+        } else {
+            switch session.status {
+            case .exited, .failed:
+                Circle().fill(Color.red.opacity(0.8)).frame(width: 7, height: 7)
+            default:
+                if session.activity.isBusy || session.progress != nil {
+                    ProgressView().controlSize(.mini)
+                } else if session.hasUnseenOutput {
+                    Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                } else {
+                    Circle().fill(Color.secondary.opacity(0.4)).frame(width: 7, height: 7)
+                }
             }
         }
     }
