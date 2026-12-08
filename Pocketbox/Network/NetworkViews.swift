@@ -23,10 +23,13 @@ struct NetworkCard: View {
             } else {
                 Text("No network connection.").font(.footnote).foregroundStyle(.secondary)
             }
+            Divider()
             NavigationLink { NetworkDevicesView() } label: {
-                Label("Devices on this network", systemImage: "dot.radiowaves.left.and.right")
+                CardRow("Devices on this network", symbol: "dot.radiowaves.left.and.right")
             }
+            .buttonStyle(.plain)
             .disabled(network.primary == nil)
+            .opacity(network.primary == nil ? 0.45 : 1)
             Text("Linux has full network access: `ssh`, `curl`, `ping`, `nmap -sT` and servers on 0.0.0.0 work. Claude Code can run `pocketbox-lan-scan` to map the network.")
                 .font(.caption).foregroundStyle(.secondary)
         }

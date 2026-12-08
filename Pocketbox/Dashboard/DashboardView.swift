@@ -105,12 +105,17 @@ struct DashboardView: View {
                         Button { UIPasteboard.general.url = port.localURL } label: { Label("Copy URL", systemImage: "doc.on.doc") }
                         Button { qrPort = port } label: { Label("Show QR Code", systemImage: "qrcode") }
                     } label: {
-                        Image(systemName: "ellipsis.circle").font(.title3)
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("More for port \(port.port)")
-                    Button("Open") { model.open(port.localURL, in: scene) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    Button { model.open(port.localURL, in: scene) } label: {
+                        Text("Open").foregroundStyle(AccentPalette.foreground)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
                 .padding(.vertical, 2)
             }
@@ -156,8 +161,16 @@ struct DashboardView: View {
                 }
             }
             if keepAlive.permissionDenied && keepAlive.journalEnabled {
-                Button("Allow location in Settings") { model.open(URL(string: UIApplication.openSettingsURLString)!, forceSafari: true) }
-                    .font(.footnote)
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        model.open(url, forceSafari: true)
+                    }
+                } label: {
+                    Text("Allow location in Settings")
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
             }
             if keepAlive.isUpdatingLocation {
                 Label("Active: Linux keeps running when you switch apps", systemImage: "checkmark.circle.fill")
@@ -169,20 +182,35 @@ struct DashboardView: View {
             if let title = keepAlive.continuedTaskTitle {
                 Label("Running in background: \(title)", systemImage: "clock.arrow.circlepath").font(.footnote)
             }
+            Divider()
             NavigationLink { JournalView() } label: {
-                Label("Open Journal (\(model.journal.entries.count))", systemImage: "map")
+                CardRow("Open Journal", symbol: "map", detail: "\(model.journal.entries.count)")
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Journal, \(model.journal.entries.count) \(model.journal.entries.count == 1 ? "entry" : "entries")")
         }
     }
 
     private var manageCard: some View {
         Card(title: "Manage", symbol: "slider.horizontal.3") {
-            NavigationLink { ProcessListView() } label: { Label("Processes", systemImage: "list.bullet.rectangle") }
-            NavigationLink { SnapshotsView() } label: { Label("Snapshots and Backups", systemImage: "externaldrive.badge.timemachine") }
-            NavigationLink { ConsoleLogView() } label: { Label("System Console", systemImage: "text.alignleft") }
-            Button { if let doctor = model.recipes.recipe("doctor") { model.run(recipe: doctor, in: scene) } } label: {
-                Label("Run Doctor", systemImage: "stethoscope")
+            VStack(spacing: 0) {
+                NavigationLink { ProcessListView() } label: {
+                    CardRow("Processes", symbol: "list.bullet.rectangle")
+                }
+                Divider().padding(.leading, 36)
+                NavigationLink { SnapshotsView() } label: {
+                    CardRow("Snapshots and Backups", symbol: "externaldrive.badge.timemachine")
+                }
+                Divider().padding(.leading, 36)
+                NavigationLink { ConsoleLogView() } label: {
+                    CardRow("System Console", symbol: "text.alignleft")
+                }
+                Divider().padding(.leading, 36)
+                Button { if let doctor = model.recipes.recipe("doctor") { model.run(recipe: doctor, in: scene) } } label: {
+                    CardRow("Run Doctor", symbol: "stethoscope", showsChevron: false)
+                }
             }
+            .buttonStyle(.plain)
         }
     }
 }
@@ -207,22 +235,77 @@ struct Card<Content: View>: View {
     }
 }
 
+/// Full-width 44 pt row for navigation links and actions inside a `Card`.
+struct CardRow: View {
+    let title: String
+    let symbol: String
+    var detail: String? = nil
+    var showsChevron = true
+
+    init(_ title: String, symbol: String, detail: String? = nil, showsChevron: Bool = true) {
+        self.title = title
+        self.symbol = symbol
+        self.detail = detail
+        self.showsChevron = showsChevron
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .foregroundStyle(.tint)
+                .frame(width: 24, alignment: .center)
+                .accessibilityHidden(true)
+            Text(title)
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
+            Spacer(minLength: 8)
+            if let detail {
+                Text(detail)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
 struct HelpCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let text: String
     let onDismiss: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "questionmark.circle.fill").font(.title3).foregroundStyle(.tint)
+            Image(systemName: "questionmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.subheadline.weight(.semibold))
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Button { withAnimation { onDismiss() } } label: { Image(systemName: "xmark").font(.caption.weight(.bold)) }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .accessibilityLabel("Dismiss help")
+            Button {
+                if reduceMotion { onDismiss() } else { withAnimation { onDismiss() } }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .padding(-10)
+            .accessibilityLabel("Dismiss help")
         }
         .padding(14)
         .background(Color.accentColor.opacity(0.1), in: .rect(cornerRadius: 14))

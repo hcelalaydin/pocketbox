@@ -87,15 +87,17 @@ struct RecipeDetailView: View {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
                     RecipeRow(recipe: recipe)
+                    let canRun = !editing && model.environment.phase.isRunning
                     Button {
                         model.run(recipe: recipe, in: scene)
                     } label: {
                         Label("Run in New Tab", systemImage: "play.fill")
+                            .foregroundStyle(canRun ? AccentPalette.foreground : Color.secondary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(editing || !model.environment.phase.isRunning)
+                    .disabled(!canRun)
                     if !model.environment.phase.isRunning {
                         Text("Available once Linux has started.").font(.caption).foregroundStyle(.secondary)
                     }

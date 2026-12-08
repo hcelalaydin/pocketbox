@@ -150,7 +150,10 @@ struct OnboardingView: View {
                 Button {
                     model.finishOnboarding(enableJournal: true, recipeID: starter.recipeID, in: scene)
                 } label: {
-                    Text("Turn On Journal").frame(maxWidth: .infinity).padding(.vertical, 8)
+                    Text("Turn On Journal")
+                        .foregroundStyle(model.canFinishOnboarding ? AccentPalette.foreground : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -232,7 +235,11 @@ struct OnboardingView: View {
 
     private func primary(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(AccentPalette.foreground)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)

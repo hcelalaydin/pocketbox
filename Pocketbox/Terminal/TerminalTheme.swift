@@ -1,6 +1,50 @@
+import Foundation
 import SwiftUI
 import UIKit
 import SwiftTerm
+
+/// App accent colours and contrasting foreground ink, matching `AccentColor.colorset`.
+/// Light mode uses deep green (`#0E7A3E`, >= 4.5:1 on white); dark mode keeps
+/// Pocketbox mint (`#34D375`) with dark ink (`#081C10`) for readable labels on solid fills.
+nonisolated enum AccentPalette {
+    static let lightAccent: UInt32 = 0x0E7A3E
+    static let darkAccent: UInt32 = 0x34D375
+    static let lightForeground: UInt32 = 0xFFFFFF
+    static let darkForeground: UInt32 = 0x081C10
+
+    /// Dynamic foreground colour for text and icons drawn over solid accent fills.
+    static let foregroundUI: UIColor = TerminalTheme.dynamicColor(light: lightForeground, dark: darkForeground)
+    static var foreground: SwiftUI.Color { SwiftUI.Color(uiColor: foregroundUI) }
+
+    /// WCAG 2.1 relative luminance for linearised sRGB channels in `0...1`.
+    static func relativeLuminance(red: Double, green: Double, blue: Double) -> Double {
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(red) + 0.7152 * linearize(green) + 0.0722 * linearize(blue)
+    }
+
+    static func relativeLuminance(hex: UInt32) -> Double {
+        let red = Double((hex >> 16) & 0xFF) / 255.0
+        let green = Double((hex >> 8) & 0xFF) / 255.0
+        let blue = Double(hex & 0xFF) / 255.0
+        return relativeLuminance(red: red, green: green, blue: blue)
+    }
+
+    /// WCAG 2.1 contrast ratio (`1.0...21.0`) between two sRGB colours.
+    static func contrastRatio(between first: (red: Double, green: Double, blue: Double),
+                              and second: (red: Double, green: Double, blue: Double)) -> Double {
+        let l1 = relativeLuminance(red: first.red, green: first.green, blue: first.blue)
+        let l2 = relativeLuminance(red: second.red, green: second.green, blue: second.blue)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    static func contrastRatio(between firstHex: UInt32, and secondHex: UInt32) -> Double {
+        let l1 = relativeLuminance(hex: firstHex)
+        let l2 = relativeLuminance(hex: secondHex)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+}
 
 /// A terminal colour scheme: background, foreground, cursor and the 16 ANSI colours.
 struct TerminalTheme: Identifiable, Hashable {
@@ -13,8 +57,37 @@ struct TerminalTheme: Identifiable, Hashable {
     let selection: UInt32
     let ansi: [UInt32]  // 16 colours
 
-    static let all: [TerminalTheme] = [midnight, paper, harbor, ember, forest, contrast]
-    static func named(_ id: String) -> TerminalTheme { all.first { $0.id == id } ?? midnight }
+    static let automaticID = "automatic"
+    static let fixed: [TerminalTheme] = [midnight, paper, harbor, ember, forest, contrast]
+
+    /// Follows the system Light/Dark appearance using Paper and Midnight.
+    static func automatic(isDark: Bool) -> TerminalTheme {
+        let base = isDark ? midnight : paper
+        return TerminalTheme(
+            id: automaticID, name: "Automatic", isDark: base.isDark,
+            background: base.background, foreground: base.foreground,
+            cursor: base.cursor, selection: base.selection, ansi: base.ansi
+        )
+    }
+
+    static var automatic: TerminalTheme {
+        automatic(isDark: UITraitCollection.current.userInterfaceStyle == .dark)
+    }
+
+    static var all: [TerminalTheme] { [automatic] + fixed }
+
+    static func all(systemIsDark: Bool) -> [TerminalTheme] {
+        [automatic(isDark: systemIsDark)] + fixed
+    }
+
+    static func named(_ id: String) -> TerminalTheme {
+        named(id, systemIsDark: UITraitCollection.current.userInterfaceStyle == .dark)
+    }
+
+    static func named(_ id: String, systemIsDark: Bool) -> TerminalTheme {
+        if id == automaticID { return automatic(isDark: systemIsDark) }
+        return fixed.first { $0.id == id } ?? midnight
+    }
 
     static let midnight = TerminalTheme(
         id: "midnight", name: "Midnight", isDark: true,
@@ -47,12 +120,45 @@ struct TerminalTheme: Identifiable, Hashable {
         ansi: [0x000000, 0xFF5555, 0x55FF55, 0xFFFF55, 0x5599FF, 0xFF55FF, 0x55FFFF, 0xE5E5E5,
                0x7F7F7F, 0xFF7777, 0x77FF77, 0xFFFF77, 0x77BBFF, 0xFF77FF, 0x77FFFF, 0xFFFFFF])
 
-    var backgroundColor: SwiftUI.Color { SwiftUI.Color(uiColor: Self.uiColor(background)) }
-    var foregroundColor: SwiftUI.Color { SwiftUI.Color(uiColor: Self.uiColor(foreground)) }
+    var backgroundColor: SwiftUI.Color {
+        if id == Self.automaticID {
+            return SwiftUI.Color(uiColor: Self.dynamicColor(light: Self.paper.background, dark: Self.midnight.background))
+        }
+        return SwiftUI.Color(uiColor: Self.uiColor(background))
+    }
 
-    static func uiColor(_ hex: UInt32) -> UIColor {
+    var foregroundColor: SwiftUI.Color {
+        if id == Self.automaticID {
+            return SwiftUI.Color(uiColor: Self.dynamicColor(light: Self.paper.foreground, dark: Self.midnight.foreground))
+        }
+        return SwiftUI.Color(uiColor: Self.uiColor(foreground))
+    }
+
+    func ansiColor(at index: Int) -> SwiftUI.Color {
+        if id == Self.automaticID {
+            return SwiftUI.Color(uiColor: Self.dynamicColor(light: Self.paper.ansi[index],
+                                                            dark: Self.midnight.ansi[index]))
+        }
+        return SwiftUI.Color(uiColor: Self.uiColor(ansi[index]))
+    }
+
+    /// Ensures bold ANSI prompt colours and dark-tuned CLI output stay legible
+    /// on light and adaptive backgrounds without altering dark theme palettes.
+    var minimumContrastRatio: CGFloat {
+        (id == Self.automaticID || !isDark) ? 4.5 : 1
+    }
+
+    nonisolated static func uiColor(_ hex: UInt32) -> UIColor {
         UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
                 blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+
+    nonisolated static func dynamicColor(light: UInt32, dark: UInt32) -> UIColor {
+        let lightColor = uiColor(light)
+        let darkColor = uiColor(dark)
+        return UIColor { traits in
+            traits.userInterfaceStyle == .dark ? darkColor : lightColor
+        }
     }
 
     func apply(to view: TerminalView) {
@@ -67,7 +173,13 @@ struct TerminalTheme: Identifiable, Hashable {
         view.caretColor = Self.uiColor(cursor)
         view.selectedTextBackgroundColor = Self.uiColor(selection)
         view.backgroundColor = Self.uiColor(background)
-        view.keyboardAppearance = isDark ? .dark : .light
+        view.minimumContrastRatio = minimumContrastRatio
+        view.updateColorScheme(isDark ? .dark : .light)
+        let targetKeyboard: UIKeyboardAppearance = isDark ? .dark : .light
+        if view.keyboardAppearance != targetKeyboard {
+            view.keyboardAppearance = targetKeyboard
+            if view.isFirstResponder { view.reloadInputViews() }
+        }
     }
 }
 
@@ -95,13 +207,20 @@ enum TerminalFont: String, CaseIterable, Identifiable {
 /// Persisted appearance and terminal behaviour preferences.
 @Observable
 final class AppearanceSettings {
-    var themeID: String { didSet { defaults.set(themeID, forKey: "appearance.theme") } }
+    static let themeKey = "appearance.theme"
+    private static let onboardingDoneKey = "onboarding.done"
+
+    var themeID: String { didSet { defaults.set(themeID, forKey: Self.themeKey) } }
+    /// Tracks the current system Light/Dark mode so Automatic theme updates live.
+    var systemIsDark: Bool
     var font: TerminalFont { didSet { defaults.set(font.rawValue, forKey: "appearance.font") } }
     var fontSize: Double { didSet { defaults.set(fontSize, forKey: "appearance.fontSize") } }
     var keepScreenAwake: Bool {
         didSet {
             defaults.set(keepScreenAwake, forKey: "terminal.keepAwake")
-            UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+            if defaults === UserDefaults.standard {
+                UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+            }
         }
     }
     var hapticKeys: Bool { didSet { defaults.set(hapticKeys, forKey: "terminal.hapticKeys") } }
@@ -113,10 +232,12 @@ final class AppearanceSettings {
     /// Ask before a Linux program scans the local network. Always on in the App Store build.
     var askBeforeNetworkScan: Bool { didSet { defaults.set(askBeforeNetworkScan, forKey: "network.askBeforeScan") } }
 
-    private let defaults = UserDefaults.standard
+    @ObservationIgnored private let defaults: UserDefaults
 
-    init() {
-        themeID = defaults.string(forKey: "appearance.theme") ?? TerminalTheme.midnight.id
+    init(defaults: UserDefaults = .standard, systemIsDark: Bool? = nil) {
+        self.defaults = defaults
+        self.systemIsDark = systemIsDark ?? (UITraitCollection.current.userInterfaceStyle == .dark)
+        themeID = Self.initialThemeID(defaults: defaults)
         font = TerminalFont(rawValue: defaults.string(forKey: "appearance.font") ?? "") ?? .jetbrains
         let size = defaults.double(forKey: "appearance.fontSize")
         fontSize = size > 0 ? size : (UIDevice.current.userInterfaceIdiom == .pad ? 15 : 12)
@@ -128,11 +249,38 @@ final class AppearanceSettings {
         askBeforeNetworkScan = Distribution.allowsSkippingScanConsent
             ? defaults.object(forKey: "network.askBeforeScan") as? Bool ?? true
             : true
-        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+        if defaults === UserDefaults.standard {
+            UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+        }
     }
 
-    var theme: TerminalTheme { TerminalTheme.named(themeID) }
+    /// Resolves the initial theme: saved preference first, Midnight for upgraded
+    /// installs that never changed theme, and Automatic for new installs.
+    static func initialThemeID(defaults: UserDefaults) -> String {
+        if let saved = defaults.string(forKey: themeKey), !saved.isEmpty {
+            return saved
+        }
+        // Older builds wrote `false` to `onboarding.done` during a Welcome replay,
+        // so any stored value indicates an upgraded install rather than a fresh one.
+        let resolved = defaults.object(forKey: onboardingDoneKey) != nil
+            ? TerminalTheme.midnight.id
+            : TerminalTheme.automaticID
+        defaults.set(resolved, forKey: themeKey)
+        return resolved
+    }
+
+    var isAutomaticTheme: Bool { themeID == TerminalTheme.automaticID }
+    var theme: TerminalTheme { TerminalTheme.named(themeID, systemIsDark: systemIsDark) }
     var uiFont: UIFont { font.font(size: fontSize) }
+
+    /// Records the current system appearance. Returns `true` when open terminals
+    /// need their colours re-applied.
+    @discardableResult
+    func updateSystemAppearance(isDark: Bool) -> Bool {
+        guard systemIsDark != isDark else { return false }
+        systemIsDark = isDark
+        return isAutomaticTheme
+    }
 
     func adjustFontSize(by delta: Double) {
         fontSize = min(28, max(8, fontSize + delta))
